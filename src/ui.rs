@@ -1,6 +1,8 @@
 //! Interface gráfica nativa em egui inspirada no visual limpo e escuro do ZapFast.
 
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
+use serde::{Deserialize, Serialize};
+use std::fs;
 
 use crate::auth::{AuthService, Role, Sessao};
 use crate::cadastros::CadastroService;
@@ -51,15 +53,34 @@ pub struct ErpApp {
     pedido_qtd: String,
 }
 
+const DATA_FILE: &str = "erp_data.json";
+
+#[derive(Serialize)]
+struct PersistenciaDadosRef<'a> {
+    cadastros: &'a CadastroService,
+    operacoes: &'a OperacaoService,
+}
+
+#[derive(Deserialize)]
+struct PersistenciaDados {
+    cadastros: CadastroService,
+    operacoes: OperacaoService,
+}
+
 impl Default for ErpApp {
     fn default() -> Self {
         let mut auth = AuthService::new();
         let _ = auth.cadastrar_usuario("admin", "1234", Role::Admin);
+        let (cadastros, operacoes) = fs::read_to_string(DATA_FILE)
+            .ok()
+            .and_then(|s| serde_json::from_str::<PersistenciaDados>(&s).ok())
+            .map(|d| (d.cadastros, d.operacoes))
+            .unwrap_or_else(|| (CadastroService::new(), OperacaoService::new()));
         Self {
             auth,
             sessao: None,
-            cadastros: CadastroService::new(),
-            operacoes: OperacaoService::new(),
+            cadastros,
+            operacoes,
             aba_ativa: Aba::Clientes,
             tema_aplicado: false,
             login_usuario: "admin".to_string(),
@@ -104,6 +125,16 @@ impl ErpApp {
         ctx.set_style(style);
 
         self.tema_aplicado = true;
+    }
+
+    fn salvar_dados(&self) {
+        let dados = PersistenciaDadosRef {
+            cadastros: &self.cadastros,
+            operacoes: &self.operacoes,
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&dados) {
+            let _ = fs::write(DATA_FILE, json);
+        }
     }
 
     fn card_frame() -> egui::Frame {
@@ -267,6 +298,7 @@ impl eframe::App for ErpApp {
                                             self.mensagem_status = format!("Cliente #{} criado.", c.id);
                                             self.cliente_nome.clear();
                                             self.cliente_doc.clear();
+                                            self.salvar_dados();
                                         }
                                         Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
                                     }
@@ -322,6 +354,7 @@ impl eframe::App for ErpApp {
                                             self.mensagem_status = format!("Produto #{} criado.", p.id);
                                             self.produto_sku.clear();
                                             self.produto_desc.clear();
+                                            self.salvar_dados();
                                         }
                                         Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
                                     }
@@ -366,6 +399,7 @@ impl eframe::App for ErpApp {
                                             self.mensagem_status = format!("Fornecedor #{} criado.", f.id);
                                             self.forn_razao.clear();
                                             self.forn_doc.clear();
+                                            self.salvar_dados();
                                         }
                                         Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
                                     }
@@ -409,6 +443,7 @@ impl eframe::App for ErpApp {
                                     match self.operacoes.confirmar_pedido(&mut self.cadastros, cid, vec![(pid, qtd)]) {
                                         Ok(ped) => {
                                             self.mensagem_status = format!("Pedido #{} confirmado (R$ {:.2}).", ped.id, ped.total);
+                                            self.salvar_dados();
                                         }
                                         Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
                                     }
