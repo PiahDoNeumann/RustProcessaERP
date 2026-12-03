@@ -431,26 +431,40 @@ impl eframe::App for ErpApp {
                         ui.heading("SysMan + SysCad — Empresas e Cadastro Unificado");
                         ui.add_space(6.0);
                         Self::card_frame().show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Razão Social:");
-                                ui.text_edit_singleline(&mut self.emp_razao);
-                                ui.label("Nome Fantasia:");
-                                ui.text_edit_singleline(&mut self.emp_fantasia);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.emp_razao)
+                                        .hint_text("Ex: Processa Ltda")
+                                        .desired_width(180.0),
+                                );
+                                ui.label("Fantasia:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.emp_fantasia)
+                                        .hint_text("Nome fantasia")
+                                        .desired_width(140.0),
+                                );
                                 ui.label("CNPJ:");
-                                ui.text_edit_singleline(&mut self.emp_cnpj);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.emp_cnpj)
+                                        .hint_text("00.000.000/0001-00")
+                                        .desired_width(140.0),
+                                );
                                 let btn_lbl = if self.emp_edit_id.is_some() {
                                     "Salvar Alteração"
                                 } else {
                                     "Criar Empresa"
                                 };
                                 if ui.add(egui::Button::new(btn_lbl).fill(ACCENT)).clicked() {
-                                    if let Some(eid) = self.emp_edit_id {
+                                    if self.emp_razao.trim().is_empty() || self.emp_cnpj.trim().is_empty() {
+                                        self.mensagem_status = "Preencha Razão Social e CNPJ.".to_string();
+                                    } else if let Some(eid) = self.emp_edit_id {
                                         if let Some(emp) = self.syscad.empresas.get_mut(&eid) {
-                                            emp.razao_social = self.emp_razao.clone();
-                                            emp.cnpj = self.emp_cnpj.clone();
+                                            emp.razao_social = self.emp_razao.trim().to_string();
+                                            emp.cnpj = self.emp_cnpj.trim().to_string();
                                         }
                                         if let Some(client) = self.db_client.as_mut() {
-                                            let _ = atualizar_empresa(client, eid as i64, &self.emp_razao, &self.emp_fantasia, &self.emp_cnpj);
+                                            let _ = atualizar_empresa(client, eid as i64, self.emp_razao.trim(), self.emp_fantasia.trim(), self.emp_cnpj.trim());
                                         }
                                         self.mensagem_status = format!("Empresa #{} atualizada.", eid);
                                         self.emp_edit_id = None;
@@ -459,10 +473,10 @@ impl eframe::App for ErpApp {
                                         self.emp_cnpj.clear();
                                         self.salvar_dados();
                                     } else {
-                                        match self.syscad.criar_empresa(&self.emp_razao, &self.emp_cnpj) {
+                                        match self.syscad.criar_empresa(self.emp_razao.trim(), self.emp_cnpj.trim()) {
                                             Ok(e) => {
                                                 if let Some(client) = self.db_client.as_mut() {
-                                                    let _ = inserir_empresa(client, &e.razao_social, &self.emp_fantasia, &e.cnpj, 0);
+                                                    let _ = inserir_empresa(client, &e.razao_social, self.emp_fantasia.trim(), &e.cnpj, 0);
                                                 }
                                                 self.mensagem_status = format!("Empresa #{} criada.", e.id);
                                                 self.emp_razao.clear();
@@ -481,20 +495,28 @@ impl eframe::App for ErpApp {
                                     self.emp_cnpj.clear();
                                 }
                             });
+                            let mut empresas_ord: Vec<_> = self.syscad.empresas.values().cloned().collect();
+                            empresas_ord.sort_by_key(|e| e.id);
                             let mut editar_emp: Option<(u64, String, String)> = None;
+                            let mut usar_emp_id: Option<u64> = None;
                             egui::Grid::new("grid_empresas").striped(true).num_columns(4).show(ui, |ui| {
                                 ui.strong("ID");
                                 ui.strong("Razão Social");
                                 ui.strong("CNPJ");
-                                ui.strong("Ação");
+                                ui.strong("Ações");
                                 ui.end_row();
-                                for emp in self.syscad.empresas.values() {
+                                for emp in empresas_ord {
                                     ui.label(format!("#{}", emp.id));
                                     ui.label(&emp.razao_social);
                                     ui.label(&emp.cnpj);
-                                    if ui.button("Editar").clicked() {
-                                        editar_emp = Some((emp.id, emp.razao_social.clone(), emp.cnpj.clone()));
-                                    }
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Editar").clicked() {
+                                            editar_emp = Some((emp.id, emp.razao_social.clone(), emp.cnpj.clone()));
+                                        }
+                                        if ui.button("Usar").clicked() {
+                                            usar_emp_id = Some(emp.id);
+                                        }
+                                    });
                                     ui.end_row();
                                 }
                             });
@@ -502,6 +524,10 @@ impl eframe::App for ErpApp {
                                 self.emp_edit_id = Some(id);
                                 self.emp_razao = razao;
                                 self.emp_cnpj = cnpj;
+                            }
+                            if let Some(id) = usar_emp_id {
+                                self.cad_emp_id = id.to_string();
+                                self.mensagem_status = format!("Empresa #{} selecionada para cadastro.", id);
                             }
                             ui.separator();
                             ui.horizontal(|ui| {
