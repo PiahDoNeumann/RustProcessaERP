@@ -1025,6 +1025,29 @@ impl eframe::App for ErpApp {
                 });
             });
 
+        // Backdrop modal para fechar SlideOver ao clicar fora ou pressionar Esc
+        if self.aba_ativa == Aba::SysCad && (self.emp_drawer_aberto || self.cad_drawer_aberto) {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.emp_drawer_aberto = false;
+                self.cad_drawer_aberto = false;
+                self.emp_edit_id = None;
+            }
+            let screen_rect = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("slideover_backdrop"))
+                .fixed_pos(screen_rect.min)
+                .order(egui::Order::Middle)
+                .show(ctx, |ui| {
+                    let resp = ui.allocate_rect(screen_rect, egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(screen_rect, 0.0, Color32::from_black_alpha(130));
+                    if resp.clicked() {
+                        self.emp_drawer_aberto = false;
+                        self.cad_drawer_aberto = false;
+                        self.emp_edit_id = None;
+                    }
+                });
+        }
+
         // SlideOver direito para Empresa
         if self.aba_ativa == Aba::SysCad && self.emp_drawer_aberto {
             egui::SidePanel::right("slideover_empresa")
