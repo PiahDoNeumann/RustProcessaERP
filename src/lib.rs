@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod cadastros;
+pub mod db;
 pub mod operacoes;
 pub mod pdv;
 pub mod syscad;

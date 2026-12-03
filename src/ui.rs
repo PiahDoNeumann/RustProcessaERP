@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 
 use crate::auth::{AuthService, Role, Sessao};
+use crate::db::{conectar_e_migrar, DbConfig};
 use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
 use crate::syscad::{PapelCadastro, SysCadService};
 use crate::syscrm::SysCrmService;
@@ -154,6 +155,14 @@ impl Default for ErpApp {
             ),
         };
 
+        let status_inicial = match DbConfig::from_env() {
+            Some(cfg) => match conectar_e_migrar(&cfg.url) {
+                Ok(_) => "PostgreSQL conectado e schema verificado.".to_string(),
+                Err(e) => format!("PostgreSQL indisponível ({}); usando JSON local.", e),
+            },
+            None => "Modo local (erp_data.json). Defina DATABASE_URL para PostgreSQL.".to_string(),
+        };
+
         Self {
             auth,
             sessao: None,
@@ -170,7 +179,7 @@ impl Default for ErpApp {
             tema_aplicado: false,
             login_usuario: "admin".to_string(),
             login_senha: String::new(),
-            mensagem_status: "Pronto para operar.".to_string(),
+            mensagem_status: status_inicial,
             emp_razao: String::new(),
             emp_cnpj: String::new(),
             cad_emp_id: "1".to_string(),
