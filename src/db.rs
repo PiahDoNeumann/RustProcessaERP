@@ -192,6 +192,21 @@ pub fn listar_cadastros(client: &mut Client) -> Result<Vec<(i64, i64, String, St
         .collect())
 }
 
+/// Atualiza os dados de uma empresa no PostgreSQL.
+pub fn atualizar_empresa(
+    client: &mut Client,
+    empresa_id: i64,
+    razao_social: &str,
+    nome_fantasia: &str,
+    cnpj: &str,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "UPDATE empresas SET razao_social = $1, nome_fantasia = $2, cnpj = $3 WHERE id = $4",
+        &[&razao_social, &nome_fantasia, &cnpj, &empresa_id],
+    )?;
+    Ok(())
+}
+
 /// Atualiza o estado ativo/inativo de um cadastro (inativação lógica do Delphi).
 pub fn atualizar_ativo_cadastro(
     client: &mut Client,
