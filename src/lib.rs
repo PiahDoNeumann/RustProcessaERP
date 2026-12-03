@@ -9,6 +9,7 @@ pub mod syscad;
 pub mod syscrm;
 pub mod sysctb;
 pub mod sysestq;
+pub mod sysext;
 pub mod sysfin;
 pub mod sysped;
 pub mod syssrv;
