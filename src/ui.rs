@@ -8,7 +8,8 @@ use std::fs;
 use crate::auth::{AuthService, Role, Sessao};
 use crate::db::{
     conectar_e_migrar, inserir_almoxarifado, inserir_cadastro, inserir_duplicata,
-    inserir_empresa, inserir_ordem_servico, inserir_pedido, DbConfig,
+    inserir_empresa, inserir_ordem_servico, inserir_pedido, listar_cadastros, listar_empresas,
+    DbConfig,
 };
 use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
 use crate::syscad::{PapelCadastro, SysCadService};
@@ -144,7 +145,7 @@ impl Default for ErpApp {
             .ok()
             .and_then(|s| serde_json::from_str::<PersistenciaDados>(&s).ok());
 
-        let (syscad, sysestq, sysped, sysfin, syssrv, sysctb, systrans, syscrm, pdv) = match dados {
+        let (mut syscad, sysestq, sysped, sysfin, syssrv, sysctb, systrans, syscrm, pdv) = match dados {
             Some(d) => (d.syscad, d.sysestq, d.sysped, d.sysfin, d.syssrv, d.sysctb, d.systrans, d.syscrm, d.pdv),
             None => (
                 SysCadService::new(),
@@ -159,13 +160,26 @@ impl Default for ErpApp {
             ),
         };
 
-        let (db_client, status_inicial) = match DbConfig::from_env() {
+        let (mut db_client, status_inicial) = match DbConfig::from_env() {
             Some(cfg) => match conectar_e_migrar(&cfg.url) {
                 Ok(c) => (Some(c), "PostgreSQL conectado e schema verificado.".to_string()),
                 Err(e) => (None, format!("PostgreSQL indisponível ({}); usando JSON local.", e)),
             },
             None => (None, "Modo local (erp_data.json). Defina DATABASE_URL para PostgreSQL.".to_string()),
         };
+
+        if let Some(client) = db_client.as_mut() {
+            if let Ok(emps) = listar_empresas(client) {
+                for (_id, razao, cnpj, _ativa) in emps {
+                    let _ = syscad.criar_empresa(&razao, &cnpj);
+                }
+            }
+            if let Ok(cads) = listar_cadastros(client) {
+                for (_id, emp_id, nome, doc, _ativo) in cads {
+                    let _ = syscad.criar_cadastro(emp_id as u64, &nome, &doc, vec![PapelCadastro::Cliente]);
+                }
+            }
+        }
 
         Self {
             auth,
