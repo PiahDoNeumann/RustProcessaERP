@@ -163,6 +163,27 @@ pub fn inserir_ordem_servico(
     Ok(row.get(0))
 }
 
+/// Lista empresas cadastradas no PostgreSQL.
+pub fn listar_empresas(client: &mut Client) -> Result<Vec<(i64, String, String, bool)>, postgres::Error> {
+    let rows = client.query("SELECT id, razao_social, cnpj, ativa FROM empresas ORDER BY id", &[])?;
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+        .collect())
+}
+
+/// Lista cadastros unificados no PostgreSQL.
+pub fn listar_cadastros(client: &mut Client) -> Result<Vec<(i64, i64, String, String, bool)>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, empresa_id, nome_razao, documento, ativo FROM cadastros ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
