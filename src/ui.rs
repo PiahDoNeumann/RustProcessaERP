@@ -13,7 +13,7 @@ use crate::db::{
     listar_empresas, DbConfig,
 };
 use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
-use crate::syscad::{PapelCadastro, SysCadService};
+use crate::syscad::{formatar_documento, limpar_documento, PapelCadastro, SysCadService};
 use crate::syscrm::SysCrmService;
 use crate::sysctb::SysCtbService;
 use crate::sysestq::{SysEstqService, TipoMovimentacaoEstoque, TipoOperacaoEstoque};
@@ -502,7 +502,7 @@ impl eframe::App for ErpApp {
                                         ui.label(format!("#{}", c.id));
                                         ui.label(format!("{}", c.empresa_id));
                                         ui.label(&c.nome_razao);
-                                        ui.label(&c.documento);
+                                        ui.label(formatar_documento(&c.documento, c.documento.len() <= 11));
                                         ui.label(papeis_lbl.join(", "));
                                         ui.label(if c.ativo { "Ativo" } else { "Inativo" });
                                         ui.horizontal(|ui| {
@@ -562,7 +562,7 @@ impl eframe::App for ErpApp {
                                     for emp in empresas_ord {
                                         ui.label(format!("#{}", emp.id));
                                         ui.label(&emp.razao_social);
-                                        ui.label(&emp.cnpj);
+                                        ui.label(formatar_documento(&emp.cnpj, false));
                                         if ui.button("Editar").clicked() {
                                             editar_emp = Some((emp.id, emp.razao_social.clone(), emp.cnpj.clone()));
                                         }
@@ -1112,27 +1112,30 @@ impl eframe::App for ErpApp {
                             ui.add(egui::TextEdit::singleline(&mut self.emp_fantasia).hint_text("Nome fantasia").desired_width(ui.available_width()));
                             ui.add_space(6.0);
                             ui.label("CNPJ:");
-                            ui.add(egui::TextEdit::singleline(&mut self.emp_cnpj).hint_text("00.000.000/0001-00").desired_width(ui.available_width()));
+                            if ui.add(egui::TextEdit::singleline(&mut self.emp_cnpj).hint_text("00.000.000/0001-00 ou alfanumérico").desired_width(ui.available_width())).changed() {
+                                self.emp_cnpj = formatar_documento(&self.emp_cnpj, false);
+                            }
                             ui.add_space(16.0);
                             ui.horizontal(|ui| {
                                 let lbl = if self.emp_edit_id.is_some() { "Salvar Alteração" } else { "Salvar" };
                                 if ui.add(egui::Button::new(lbl).fill(ACCENT)).clicked() {
-                                    if self.emp_razao.trim().is_empty() || self.emp_cnpj.trim().is_empty() {
+                                    let cnpj_limpo = limpar_documento(&self.emp_cnpj, false);
+                                    if self.emp_razao.trim().is_empty() || cnpj_limpo.is_empty() {
                                         self.mensagem_status = "Preencha Razão Social e CNPJ.".to_string();
                                     } else if let Some(eid) = self.emp_edit_id {
                                         if let Some(emp) = self.syscad.empresas.get_mut(&eid) {
                                             emp.razao_social = self.emp_razao.trim().to_string();
-                                            emp.cnpj = self.emp_cnpj.trim().to_string();
+                                            emp.cnpj = cnpj_limpo.clone();
                                         }
                                         if let Some(client) = self.db_client.as_mut() {
-                                            let _ = atualizar_empresa(client, eid as i64, self.emp_razao.trim(), self.emp_fantasia.trim(), self.emp_cnpj.trim());
+                                            let _ = atualizar_empresa(client, eid as i64, self.emp_razao.trim(), self.emp_fantasia.trim(), &cnpj_limpo);
                                         }
                                         self.mensagem_status = format!("Empresa #{} atualizada.", eid);
                                         self.emp_edit_id = None;
                                         self.emp_drawer_aberto = false;
                                         self.salvar_dados();
                                     } else {
-                                        match self.syscad.criar_empresa(self.emp_razao.trim(), self.emp_cnpj.trim()) {
+                                        match self.syscad.criar_empresa(self.emp_razao.trim(), &cnpj_limpo) {
                                             Ok(e) => {
                                                 if let Some(client) = self.db_client.as_mut() {
                                                     let _ = inserir_empresa(client, &e.razao_social, self.emp_fantasia.trim(), &e.cnpj, 0);
@@ -1185,7 +1188,9 @@ impl eframe::App for ErpApp {
                             ui.add(egui::TextEdit::singleline(&mut self.cad_nome).hint_text("Nome completo ou razão social").desired_width(ui.available_width()));
                             ui.add_space(6.0);
                             ui.label(if self.cad_eh_pf { "CPF:" } else { "CNPJ:" });
-                            ui.add(egui::TextEdit::singleline(&mut self.cad_doc).hint_text("Somente números").desired_width(ui.available_width()));
+                            if ui.add(egui::TextEdit::singleline(&mut self.cad_doc).hint_text(if self.cad_eh_pf { "000.000.000-00" } else { "AA.AAA.AAA/AAAA-00" }).desired_width(ui.available_width())).changed() {
+                                self.cad_doc = formatar_documento(&self.cad_doc, self.cad_eh_pf);
+                            }
                             ui.add_space(8.0);
                             ui.label("Papéis (mesmo CPF/CNPJ pode acumular papéis):");
                             ui.checkbox(&mut self.cad_papeis[0], "Cliente");
@@ -1203,16 +1208,17 @@ impl eframe::App for ErpApp {
                                     if self.cad_papeis[3] { papeis.push(PapelCadastro::Representante); }
                                     let tcad: i16 = if self.cad_eh_pf { 1 } else { 0 };
 
-                                    if self.cad_nome.trim().is_empty() || self.cad_doc.trim().is_empty() || papeis.is_empty() {
+                                    let doc_limpo = limpar_documento(&self.cad_doc, self.cad_eh_pf);
+                                    if self.cad_nome.trim().is_empty() || doc_limpo.is_empty() || papeis.is_empty() {
                                         self.mensagem_status = "Preencha Nome, Documento e ao menos 1 papel.".to_string();
                                     } else if let Some(cid) = self.cad_edit_id {
                                         if let Some(c) = self.syscad.cadastros.get_mut(&cid) {
                                             c.nome_razao = self.cad_nome.trim().to_string();
-                                            c.documento = self.cad_doc.trim().to_string();
+                                            c.documento = doc_limpo.clone();
                                             c.papeis = papeis.into_iter().collect();
                                         }
                                         if let Some(client) = self.db_client.as_mut() {
-                                            let _ = atualizar_cadastro(client, cid as i64, tcad, self.cad_nome.trim(), self.cad_doc.trim());
+                                            let _ = atualizar_cadastro(client, cid as i64, tcad, self.cad_nome.trim(), &doc_limpo);
                                         }
                                         self.mensagem_status = format!("Cadastro #{} atualizado.", cid);
                                         self.cad_edit_id = None;
@@ -1220,7 +1226,7 @@ impl eframe::App for ErpApp {
                                         self.salvar_dados();
                                     } else {
                                         let eid = self.cad_emp_id.parse::<u64>().unwrap_or(1);
-                                        match self.syscad.criar_cadastro(eid, self.cad_nome.trim(), self.cad_doc.trim(), papeis) {
+                                        match self.syscad.criar_cadastro(eid, self.cad_nome.trim(), &doc_limpo, papeis) {
                                             Ok(c) => {
                                                 if let Some(client) = self.db_client.as_mut() {
                                                     let _ = inserir_cadastro(client, eid as i64, &c.nome_razao, &c.documento);

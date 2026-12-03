@@ -4,6 +4,48 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+/// Remove máscara de CPF (apenas dígitos, máx 11) ou CNPJ alfanumérico (A-Z/0-9 em maiúsculas, máx 14).
+pub fn limpar_documento(raw: &str, eh_pf: bool) -> String {
+    if eh_pf {
+        raw.chars().filter(|c| c.is_ascii_digit()).take(11).collect()
+    } else {
+        raw.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_uppercase())
+            .take(14)
+            .collect()
+    }
+}
+
+/// Formata CPF (`000.000.000-00`) ou CNPJ alfanumérico (`AA.AAA.AAA/AAAA-00`) apenas para exibição.
+pub fn formatar_documento(raw: &str, eh_pf: bool) -> String {
+    let clean = limpar_documento(raw, eh_pf);
+    let chars: Vec<char> = clean.chars().collect();
+    let mut out = String::new();
+    if eh_pf {
+        for (i, ch) in chars.iter().enumerate() {
+            if i == 3 || i == 6 {
+                out.push('.');
+            } else if i == 9 {
+                out.push('-');
+            }
+            out.push(*ch);
+        }
+    } else {
+        for (i, ch) in chars.iter().enumerate() {
+            if i == 2 || i == 5 {
+                out.push('.');
+            } else if i == 8 {
+                out.push('/');
+            } else if i == 12 {
+                out.push('-');
+            }
+            out.push(*ch);
+        }
+    }
+    out
+}
+
 /// Papéis (especializações) de um Cadastro Unificado (`CADASTROS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PapelCadastro {
@@ -155,5 +197,13 @@ mod tests {
         let salvo = svc.cadastros.get(&cad.id).unwrap();
         assert!(salvo.papeis.contains(&PapelCadastro::Cliente));
         assert!(salvo.papeis.contains(&PapelCadastro::Fornecedor));
+    }
+
+    #[test]
+    fn limpa_e_formata_cpf_e_cnpj_alfanumerico() {
+        assert_eq!(limpar_documento("123.456.789-00", true), "12345678900");
+        assert_eq!(formatar_documento("12345678900", true), "123.456.789-00");
+        assert_eq!(limpar_documento("12.abc.345/0001-99", false), "12ABC345000199");
+        assert_eq!(formatar_documento("12ABC345000199", false), "12.ABC.345/0001-99");
     }
 }
