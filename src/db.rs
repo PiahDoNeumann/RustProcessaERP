@@ -115,6 +115,54 @@ pub fn inserir_almoxarifado(
     Ok(row.get(0))
 }
 
+/// Insere um pedido comercial no PostgreSQL e retorna o ID gerado.
+pub fn inserir_pedido(
+    client: &mut Client,
+    empresa_id: i64,
+    cadastro_id: i64,
+    tipo: &str,
+    status: &str,
+    total: f64,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO pedidos (empresa_id, cadastro_id, tipo, status, total) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        &[&empresa_id, &cadastro_id, &tipo, &status, &total],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Insere uma duplicata financeira no PostgreSQL e retorna o ID gerado.
+pub fn inserir_duplicata(
+    client: &mut Client,
+    empresa_id: i64,
+    pedido_id: i64,
+    cadastro_id: i64,
+    numero_parcela: i32,
+    valor: f64,
+    status: &str,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO duplicatas (empresa_id, pedido_id, cadastro_id, numero_parcela, valor, status) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+        &[&empresa_id, &pedido_id, &cadastro_id, &numero_parcela, &valor, &status],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Insere uma ordem de serviço no PostgreSQL e retorna o ID gerado.
+pub fn inserir_ordem_servico(
+    client: &mut Client,
+    empresa_id: i64,
+    cadastro_id: i64,
+    descricao_problema: &str,
+    status: &str,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO ordens_servico (empresa_id, cadastro_id, descricao_problema, status) VALUES ($1, $2, $3, $4) RETURNING id",
+        &[&empresa_id, &cadastro_id, &descricao_problema, &status],
+    )?;
+    Ok(row.get(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

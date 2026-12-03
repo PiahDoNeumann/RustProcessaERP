@@ -7,7 +7,8 @@ use std::fs;
 
 use crate::auth::{AuthService, Role, Sessao};
 use crate::db::{
-    conectar_e_migrar, inserir_almoxarifado, inserir_cadastro, inserir_empresa, DbConfig,
+    conectar_e_migrar, inserir_almoxarifado, inserir_cadastro, inserir_duplicata,
+    inserir_empresa, inserir_ordem_servico, inserir_pedido, DbConfig,
 };
 use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
 use crate::syscad::{PapelCadastro, SysCadService};
@@ -580,6 +581,9 @@ impl eframe::App for ErpApp {
                                         op,
                                     ) {
                                         Ok(p) => {
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let _ = inserir_pedido(client, 1, cid as i64, "Venda", "Aberto", p.total());
+                                            }
                                             self.mensagem_status = format!("Pedido #{} criado.", p.id);
                                             self.salvar_dados();
                                         }
@@ -649,6 +653,9 @@ impl eframe::App for ErpApp {
                                     let val = self.fin_valor.parse::<f64>().unwrap_or(0.0);
                                     match self.sysfin.emitir_duplicata(1, pid, cid, 1, val) {
                                         Ok(d) => {
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let _ = inserir_duplicata(client, 1, pid as i64, cid as i64, 1, val, "Aberta");
+                                            }
                                             self.mensagem_status = format!("Duplicata #{} emitida.", d.id);
                                             self.salvar_dados();
                                         }
@@ -701,6 +708,9 @@ impl eframe::App for ErpApp {
                                 if ui.add(egui::Button::new("Abrir OS").fill(ACCENT)).clicked() {
                                     let cid = self.os_cad_id.parse::<u64>().unwrap_or(1);
                                     let os = self.syssrv.abrir_os(1, cid, &self.os_desc);
+                                    if let Some(client) = self.db_client.as_mut() {
+                                        let _ = inserir_ordem_servico(client, 1, cid as i64, &os.descricao_problema, "Aberta");
+                                    }
                                     let _ = self.syssrv.adicionar_insumo(
                                         os.id,
                                         InsumoOS {
