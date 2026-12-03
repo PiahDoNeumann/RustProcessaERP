@@ -7,6 +7,7 @@ use std::fs;
 
 use crate::auth::{AuthService, Role, Sessao};
 use crate::db::{
+    atualizar_ativo_cadastro, atualizar_status_duplicata, atualizar_status_pedido,
     conectar_e_migrar, inserir_almoxarifado, inserir_cadastro, inserir_duplicata,
     inserir_empresa, inserir_ordem_servico, inserir_pedido, listar_cadastros, listar_empresas,
     DbConfig,
@@ -98,6 +99,7 @@ pub struct ErpApp {
     cad_nome: String,
     cad_doc: String,
     cad_papel: PapelCadastro,
+    cad_filtro: String,
 
     // SysEstq
     almox_nome: String,
@@ -205,6 +207,7 @@ impl Default for ErpApp {
             cad_nome: String::new(),
             cad_doc: String::new(),
             cad_papel: PapelCadastro::Cliente,
+            cad_filtro: String::new(),
             almox_nome: String::new(),
             mov_prod_id: "1".to_string(),
             mov_almox_id: "1".to_string(),
@@ -479,22 +482,54 @@ impl eframe::App for ErpApp {
                         });
                         ui.add_space(10.0);
                         Self::card_frame().show(ui, |ui| {
-                            egui::Grid::new("grid_syscad").striped(true).num_columns(5).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Buscar:");
+                                ui.text_edit_singleline(&mut self.cad_filtro);
+                            });
+                            ui.separator();
+                            let filtro = self.cad_filtro.to_lowercase();
+                            let mut toggle_id: Option<(u64, bool)> = None;
+                            egui::Grid::new("grid_syscad").striped(true).num_columns(6).show(ui, |ui| {
                                 ui.strong("ID");
                                 ui.strong("Emp");
                                 ui.strong("Nome/Razão");
                                 ui.strong("Documento");
-                                ui.strong("Papéis");
+                                ui.strong("Status");
+                                ui.strong("Ação");
                                 ui.end_row();
                                 for c in self.syscad.cadastros.values() {
+                                    if !filtro.is_empty()
+                                        && !c.nome_razao.to_lowercase().contains(&filtro)
+                                        && !c.documento.to_lowercase().contains(&filtro)
+                                    {
+                                        continue;
+                                    }
                                     ui.label(format!("#{}", c.id));
                                     ui.label(format!("{}", c.empresa_id));
                                     ui.label(&c.nome_razao);
                                     ui.label(&c.documento);
-                                    ui.label(format!("{:?}", c.papeis));
+                                    ui.label(if c.ativo { "Ativo" } else { "Inativo" });
+                                    let btn_lbl = if c.ativo { "Inativar" } else { "Reativar" };
+                                    if ui.button(btn_lbl).clicked() {
+                                        toggle_id = Some((c.id, !c.ativo));
+                                    }
                                     ui.end_row();
                                 }
                             });
+                            if let Some((id, novo_ativo)) = toggle_id {
+                                if let Some(c) = self.syscad.cadastros.get_mut(&id) {
+                                    c.ativo = novo_ativo;
+                                }
+                                if let Some(client) = self.db_client.as_mut() {
+                                    let _ = atualizar_ativo_cadastro(client, id as i64, novo_ativo);
+                                }
+                                self.mensagem_status = format!(
+                                    "Cadastro #{} {}.",
+                                    id,
+                                    if novo_ativo { "reativado" } else { "inativado" }
+                                );
+                                self.salvar_dados();
+                            }
                         });
                     }
                     Aba::SysEstq => {
@@ -637,11 +672,23 @@ impl eframe::App for ErpApp {
                                 let res = if liberar {
                                     self.sysped.liberar_pedido(id, op)
                                 } else {
-                                    let total = self.sysped.pedidos.get(&id).map(|p| p.total()).unwrap_or(0.0);
-                                    self.sysped.faturar_pedido(id, vec![ParcelaPedido { numero: 1, valor: total, dias_vencimento: 30 }], op)
+                                    let (total, cad_id) = self.sysped.pedidos.get(&id).map(|p| (p.total(), p.cadastro_id)).unwrap_or((0.0, 1));
+                                    let r = self.sysped.faturar_pedido(id, vec![ParcelaPedido { numero: 1, valor: total, dias_vencimento: 30 }], op);
+                                    if r.is_ok() {
+                                        // Regra do Delphi: faturamento gera duplicata automaticamente no SysFin
+                                        let _ = self.sysfin.emitir_duplicata(1, id, cad_id, 1, total);
+                                        if let Some(client) = self.db_client.as_mut() {
+                                            let _ = inserir_duplicata(client, 1, id as i64, cad_id as i64, 1, total, "Aberta");
+                                        }
+                                    }
+                                    r
                                 };
                                 match res {
                                     Ok(()) => {
+                                        if let Some(client) = self.db_client.as_mut() {
+                                            let st = if liberar { "Liberado" } else { "Faturado" };
+                                            let _ = atualizar_status_pedido(client, id as i64, st);
+                                        }
                                         self.mensagem_status = format!("Pedido #{} atualizado.", id);
                                         self.salvar_dados();
                                     }
@@ -702,6 +749,9 @@ impl eframe::App for ErpApp {
                             if let Some(id) = baixar_id {
                                 match self.sysfin.baixar_duplicata(id, 1) {
                                     Ok(_) => {
+                                        if let Some(client) = self.db_client.as_mut() {
+                                            let _ = atualizar_status_duplicata(client, id as i64, "Paga");
+                                        }
                                         self.mensagem_status = format!("Duplicata #{} baixada.", id);
                                         self.salvar_dados();
                                     }

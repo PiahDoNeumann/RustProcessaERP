@@ -184,6 +184,45 @@ pub fn listar_cadastros(client: &mut Client) -> Result<Vec<(i64, i64, String, St
         .collect())
 }
 
+/// Atualiza o estado ativo/inativo de um cadastro (inativação lógica do Delphi).
+pub fn atualizar_ativo_cadastro(
+    client: &mut Client,
+    cadastro_id: i64,
+    ativo: bool,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "UPDATE cadastros SET ativo = $1 WHERE id = $2",
+        &[&ativo, &cadastro_id],
+    )?;
+    Ok(())
+}
+
+/// Atualiza o status de um pedido no PostgreSQL.
+pub fn atualizar_status_pedido(
+    client: &mut Client,
+    pedido_id: i64,
+    status: &str,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "UPDATE pedidos SET status = $1 WHERE id = $2",
+        &[&status, &pedido_id],
+    )?;
+    Ok(())
+}
+
+/// Atualiza o status de uma duplicata no PostgreSQL.
+pub fn atualizar_status_duplicata(
+    client: &mut Client,
+    duplicata_id: i64,
+    status: &str,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "UPDATE duplicatas SET status = $1 WHERE id = $2",
+        &[&status, &duplicata_id],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
