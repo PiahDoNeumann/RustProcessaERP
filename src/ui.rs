@@ -1048,122 +1048,130 @@ impl eframe::App for ErpApp {
                 });
         }
 
-        // SlideOver direito para Empresa
+        // SlideOver direito para Empresa (Order::Foreground acima do backdrop)
         if self.aba_ativa == Aba::SysCad && self.emp_drawer_aberto {
-            egui::SidePanel::right("slideover_empresa")
-                .resizable(false)
-                .default_width(340.0)
-                .frame(
+            let screen = ctx.screen_rect();
+            let width = 360.0;
+            egui::Area::new(egui::Id::new("slideover_empresa"))
+                .fixed_pos(egui::pos2(screen.max.x - width, screen.min.y))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
                     egui::Frame::none()
                         .fill(BG_PANEL)
                         .inner_margin(egui::Margin::same(20.0))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 69))),
-                )
-                .show(ctx, |ui| {
-                    ui.heading(if self.emp_edit_id.is_some() { "Editar Empresa" } else { "Nova Empresa" });
-                    ui.separator();
-                    ui.add_space(8.0);
-                    ui.label("Razão Social:");
-                    ui.add(egui::TextEdit::singleline(&mut self.emp_razao).hint_text("Ex: Processa Ltda").desired_width(ui.available_width()));
-                    ui.add_space(6.0);
-                    ui.label("Nome Fantasia:");
-                    ui.add(egui::TextEdit::singleline(&mut self.emp_fantasia).hint_text("Nome fantasia").desired_width(ui.available_width()));
-                    ui.add_space(6.0);
-                    ui.label("CNPJ:");
-                    ui.add(egui::TextEdit::singleline(&mut self.emp_cnpj).hint_text("00.000.000/0001-00").desired_width(ui.available_width()));
-                    ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        let lbl = if self.emp_edit_id.is_some() { "Salvar Alteração" } else { "Salvar" };
-                        if ui.add(egui::Button::new(lbl).fill(ACCENT)).clicked() {
-                            if self.emp_razao.trim().is_empty() || self.emp_cnpj.trim().is_empty() {
-                                self.mensagem_status = "Preencha Razão Social e CNPJ.".to_string();
-                            } else if let Some(eid) = self.emp_edit_id {
-                                if let Some(emp) = self.syscad.empresas.get_mut(&eid) {
-                                    emp.razao_social = self.emp_razao.trim().to_string();
-                                    emp.cnpj = self.emp_cnpj.trim().to_string();
-                                }
-                                if let Some(client) = self.db_client.as_mut() {
-                                    let _ = atualizar_empresa(client, eid as i64, self.emp_razao.trim(), self.emp_fantasia.trim(), self.emp_cnpj.trim());
-                                }
-                                self.mensagem_status = format!("Empresa #{} atualizada.", eid);
-                                self.emp_edit_id = None;
-                                self.emp_drawer_aberto = false;
-                                self.salvar_dados();
-                            } else {
-                                match self.syscad.criar_empresa(self.emp_razao.trim(), self.emp_cnpj.trim()) {
-                                    Ok(e) => {
-                                        if let Some(client) = self.db_client.as_mut() {
-                                            let _ = inserir_empresa(client, &e.razao_social, self.emp_fantasia.trim(), &e.cnpj, 0);
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 69)))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(width - 40.0, screen.height() - 40.0));
+                            ui.set_max_width(width - 40.0);
+                            ui.heading(if self.emp_edit_id.is_some() { "Editar Empresa" } else { "Nova Empresa" });
+                            ui.separator();
+                            ui.add_space(8.0);
+                            ui.label("Razão Social:");
+                            ui.add(egui::TextEdit::singleline(&mut self.emp_razao).hint_text("Ex: Processa Ltda").desired_width(ui.available_width()));
+                            ui.add_space(6.0);
+                            ui.label("Nome Fantasia:");
+                            ui.add(egui::TextEdit::singleline(&mut self.emp_fantasia).hint_text("Nome fantasia").desired_width(ui.available_width()));
+                            ui.add_space(6.0);
+                            ui.label("CNPJ:");
+                            ui.add(egui::TextEdit::singleline(&mut self.emp_cnpj).hint_text("00.000.000/0001-00").desired_width(ui.available_width()));
+                            ui.add_space(16.0);
+                            ui.horizontal(|ui| {
+                                let lbl = if self.emp_edit_id.is_some() { "Salvar Alteração" } else { "Salvar" };
+                                if ui.add(egui::Button::new(lbl).fill(ACCENT)).clicked() {
+                                    if self.emp_razao.trim().is_empty() || self.emp_cnpj.trim().is_empty() {
+                                        self.mensagem_status = "Preencha Razão Social e CNPJ.".to_string();
+                                    } else if let Some(eid) = self.emp_edit_id {
+                                        if let Some(emp) = self.syscad.empresas.get_mut(&eid) {
+                                            emp.razao_social = self.emp_razao.trim().to_string();
+                                            emp.cnpj = self.emp_cnpj.trim().to_string();
                                         }
-                                        self.mensagem_status = format!("Empresa #{} criada.", e.id);
+                                        if let Some(client) = self.db_client.as_mut() {
+                                            let _ = atualizar_empresa(client, eid as i64, self.emp_razao.trim(), self.emp_fantasia.trim(), self.emp_cnpj.trim());
+                                        }
+                                        self.mensagem_status = format!("Empresa #{} atualizada.", eid);
+                                        self.emp_edit_id = None;
                                         self.emp_drawer_aberto = false;
                                         self.salvar_dados();
+                                    } else {
+                                        match self.syscad.criar_empresa(self.emp_razao.trim(), self.emp_cnpj.trim()) {
+                                            Ok(e) => {
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    let _ = inserir_empresa(client, &e.razao_social, self.emp_fantasia.trim(), &e.cnpj, 0);
+                                                }
+                                                self.mensagem_status = format!("Empresa #{} criada.", e.id);
+                                                self.emp_drawer_aberto = false;
+                                                self.salvar_dados();
+                                            }
+                                            Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                        }
                                     }
-                                    Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
                                 }
-                            }
-                        }
-                        if ui.button("Fechar").clicked() {
-                            self.emp_drawer_aberto = false;
-                            self.emp_edit_id = None;
-                        }
-                    });
+                                if ui.button("Fechar").clicked() {
+                                    self.emp_drawer_aberto = false;
+                                    self.emp_edit_id = None;
+                                }
+                            });
+                        });
                 });
         }
 
-        // SlideOver direito para Cadastro Unificado
+        // SlideOver direito para Cadastro Unificado (Order::Foreground acima do backdrop)
         if self.aba_ativa == Aba::SysCad && self.cad_drawer_aberto {
-            egui::SidePanel::right("slideover_cadastro")
-                .resizable(false)
-                .default_width(340.0)
-                .frame(
+            let screen = ctx.screen_rect();
+            let width = 360.0;
+            egui::Area::new(egui::Id::new("slideover_cadastro"))
+                .fixed_pos(egui::pos2(screen.max.x - width, screen.min.y))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
                     egui::Frame::none()
                         .fill(BG_PANEL)
                         .inner_margin(egui::Margin::same(20.0))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 69))),
-                )
-                .show(ctx, |ui| {
-                    ui.heading("Novo Cadastro");
-                    ui.separator();
-                    ui.add_space(8.0);
-                    ui.label("Empresa ID:");
-                    ui.add(egui::TextEdit::singleline(&mut self.cad_emp_id).desired_width(ui.available_width()));
-                    ui.add_space(6.0);
-                    ui.label("Nome / Razão Social:");
-                    ui.add(egui::TextEdit::singleline(&mut self.cad_nome).hint_text("Nome completo ou razão social").desired_width(ui.available_width()));
-                    ui.add_space(6.0);
-                    ui.label("CPF / CNPJ:");
-                    ui.add(egui::TextEdit::singleline(&mut self.cad_doc).hint_text("Somente números").desired_width(ui.available_width()));
-                    ui.add_space(6.0);
-                    ui.label("Papel:");
-                    egui::ComboBox::from_id_salt("papel_cb_drawer")
-                        .selected_text(format!("{:?}", self.cad_papel))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.cad_papel, PapelCadastro::Cliente, "Cliente");
-                            ui.selectable_value(&mut self.cad_papel, PapelCadastro::Fornecedor, "Fornecedor");
-                            ui.selectable_value(&mut self.cad_papel, PapelCadastro::Funcionario, "Funcionário");
-                            ui.selectable_value(&mut self.cad_papel, PapelCadastro::Representante, "Representante");
-                        });
-                    ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new("Salvar").fill(ACCENT)).clicked() {
-                            let eid = self.cad_emp_id.parse::<u64>().unwrap_or(1);
-                            match self.syscad.criar_cadastro(eid, &self.cad_nome, &self.cad_doc, vec![self.cad_papel]) {
-                                Ok(c) => {
-                                    if let Some(client) = self.db_client.as_mut() {
-                                        let _ = inserir_cadastro(client, eid as i64, &c.nome_razao, &c.documento);
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 69)))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(width - 40.0, screen.height() - 40.0));
+                            ui.set_max_width(width - 40.0);
+                            ui.heading("Novo Cadastro");
+                            ui.separator();
+                            ui.add_space(8.0);
+                            ui.label("Empresa ID:");
+                            ui.add(egui::TextEdit::singleline(&mut self.cad_emp_id).desired_width(ui.available_width()));
+                            ui.add_space(6.0);
+                            ui.label("Nome / Razão Social:");
+                            ui.add(egui::TextEdit::singleline(&mut self.cad_nome).hint_text("Nome completo ou razão social").desired_width(ui.available_width()));
+                            ui.add_space(6.0);
+                            ui.label("CPF / CNPJ:");
+                            ui.add(egui::TextEdit::singleline(&mut self.cad_doc).hint_text("Somente números").desired_width(ui.available_width()));
+                            ui.add_space(6.0);
+                            ui.label("Papel:");
+                            egui::ComboBox::from_id_salt("papel_cb_drawer")
+                                .selected_text(format!("{:?}", self.cad_papel))
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.cad_papel, PapelCadastro::Cliente, "Cliente");
+                                    ui.selectable_value(&mut self.cad_papel, PapelCadastro::Fornecedor, "Fornecedor");
+                                    ui.selectable_value(&mut self.cad_papel, PapelCadastro::Funcionario, "Funcionário");
+                                    ui.selectable_value(&mut self.cad_papel, PapelCadastro::Representante, "Representante");
+                                });
+                            ui.add_space(16.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(egui::Button::new("Salvar").fill(ACCENT)).clicked() {
+                                    let eid = self.cad_emp_id.parse::<u64>().unwrap_or(1);
+                                    match self.syscad.criar_cadastro(eid, &self.cad_nome, &self.cad_doc, vec![self.cad_papel]) {
+                                        Ok(c) => {
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let _ = inserir_cadastro(client, eid as i64, &c.nome_razao, &c.documento);
+                                            }
+                                            self.mensagem_status = format!("Cadastro #{} criado.", c.id);
+                                            self.cad_drawer_aberto = false;
+                                            self.salvar_dados();
+                                        }
+                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
                                     }
-                                    self.mensagem_status = format!("Cadastro #{} criado.", c.id);
-                                    self.cad_drawer_aberto = false;
-                                    self.salvar_dados();
                                 }
-                                Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
-                            }
-                        }
-                        if ui.button("Fechar").clicked() {
-                            self.cad_drawer_aberto = false;
-                        }
-                    });
+                                if ui.button("Fechar").clicked() {
+                                    self.cad_drawer_aberto = false;
+                                }
+                            });
+                        });
                 });
         }
     }
