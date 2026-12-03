@@ -6,12 +6,15 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 
 use crate::auth::{AuthService, Role, Sessao};
+use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
 use crate::syscad::{PapelCadastro, SysCadService};
+use crate::syscrm::SysCrmService;
 use crate::sysctb::SysCtbService;
 use crate::sysestq::{SysEstqService, TipoMovimentacaoEstoque, TipoOperacaoEstoque};
 use crate::sysfin::SysFinService;
 use crate::sysped::{ItemPedidoComercial, ParcelaPedido, SysPedService, TipoPedido};
 use crate::syssrv::{InsumoOS, StatusOrdemServico, SysSrvService, TipoInsumo};
+use crate::systrans::{SysTransService, TipoManifesto};
 use crate::updater::{check_for_updates, github_latest_release_url, UpdateStatus, CURRENT_VERSION};
 
 const ACCENT: Color32 = Color32::from_rgb(0, 168, 132);
@@ -28,6 +31,9 @@ enum Aba {
     SysFin,
     SysSrv,
     SysCtb,
+    SysTrans,
+    SysCrm,
+    Pdv,
     Atualizacoes,
 }
 
@@ -39,6 +45,9 @@ struct PersistenciaDadosRef<'a> {
     sysfin: &'a SysFinService,
     syssrv: &'a SysSrvService,
     sysctb: &'a SysCtbService,
+    systrans: &'a SysTransService,
+    syscrm: &'a SysCrmService,
+    pdv: &'a PdvService,
 }
 
 #[derive(Deserialize)]
@@ -49,6 +58,12 @@ struct PersistenciaDados {
     sysfin: SysFinService,
     syssrv: SysSrvService,
     sysctb: SysCtbService,
+    #[serde(default)]
+    systrans: SysTransService,
+    #[serde(default)]
+    syscrm: SysCrmService,
+    #[serde(default)]
+    pdv: PdvService,
 }
 
 pub struct ErpApp {
@@ -60,6 +75,9 @@ pub struct ErpApp {
     sysfin: SysFinService,
     syssrv: SysSrvService,
     sysctb: SysCtbService,
+    systrans: SysTransService,
+    syscrm: SysCrmService,
+    pdv: PdvService,
     aba_ativa: Aba,
     tema_aplicado: bool,
 
@@ -99,6 +117,18 @@ pub struct ErpApp {
     // SysCtb
     ctb_codigo: String,
     ctb_desc: String,
+
+    // SysTrans
+    trans_placa: String,
+
+    // SysCrm
+    crm_titulo: String,
+    crm_valor: String,
+
+    // PDV
+    pdv_desc: String,
+    pdv_preco: String,
+    pdv_pago: String,
 }
 
 impl Default for ErpApp {
@@ -109,8 +139,8 @@ impl Default for ErpApp {
             .ok()
             .and_then(|s| serde_json::from_str::<PersistenciaDados>(&s).ok());
 
-        let (syscad, sysestq, sysped, sysfin, syssrv, sysctb) = match dados {
-            Some(d) => (d.syscad, d.sysestq, d.sysped, d.sysfin, d.syssrv, d.sysctb),
+        let (syscad, sysestq, sysped, sysfin, syssrv, sysctb, systrans, syscrm, pdv) = match dados {
+            Some(d) => (d.syscad, d.sysestq, d.sysped, d.sysfin, d.syssrv, d.sysctb, d.systrans, d.syscrm, d.pdv),
             None => (
                 SysCadService::new(),
                 SysEstqService::new(),
@@ -118,6 +148,9 @@ impl Default for ErpApp {
                 SysFinService::new(),
                 SysSrvService::new(),
                 SysCtbService::new(),
+                SysTransService::new(),
+                SysCrmService::new(),
+                PdvService::new(),
             ),
         };
 
@@ -130,6 +163,9 @@ impl Default for ErpApp {
             sysfin,
             syssrv,
             sysctb,
+            systrans,
+            syscrm,
+            pdv,
             aba_ativa: Aba::SysCad,
             tema_aplicado: false,
             login_usuario: "admin".to_string(),
@@ -156,6 +192,12 @@ impl Default for ErpApp {
             os_desc: String::new(),
             ctb_codigo: String::new(),
             ctb_desc: String::new(),
+            trans_placa: String::new(),
+            crm_titulo: String::new(),
+            crm_valor: "1000.00".to_string(),
+            pdv_desc: String::new(),
+            pdv_preco: "10.00".to_string(),
+            pdv_pago: "20.00".to_string(),
         }
     }
 }
@@ -169,6 +211,9 @@ impl ErpApp {
             sysfin: &self.sysfin,
             syssrv: &self.syssrv,
             sysctb: &self.sysctb,
+            systrans: &self.systrans,
+            syscrm: &self.syscrm,
+            pdv: &self.pdv,
         };
         if let Ok(json) = serde_json::to_string_pretty(&dados) {
             let _ = fs::write(DATA_FILE, json);
@@ -307,6 +352,9 @@ impl eframe::App for ErpApp {
                     (Aba::SysFin, "Financeiro (SysFin)"),
                     (Aba::SysSrv, "Serviços (SysSrv)"),
                     (Aba::SysCtb, "Contábil (SysCtb)"),
+                    (Aba::SysTrans, "Transportes (SysTrans)"),
+                    (Aba::SysCrm, "CRM (SysCrm)"),
+                    (Aba::Pdv, "PDV (Caixa)"),
                     (Aba::Atualizacoes, "Atualizações"),
                 ];
                 for (aba, label) in nav {
@@ -709,6 +757,131 @@ impl eframe::App for ErpApp {
                                     ui.label(&c.codigo);
                                     ui.label(&c.descricao);
                                     ui.label(format!("R$ {:.2}", c.saldo));
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                    }
+                    Aba::SysTrans => {
+                        ui.heading("SysTrans — Manifestos de Transporte");
+                        ui.add_space(6.0);
+                        Self::card_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Placa:");
+                                ui.text_edit_singleline(&mut self.trans_placa);
+                                if ui.add(egui::Button::new("Criar Manifesto").fill(ACCENT)).clicked() {
+                                    let m = self.systrans.criar_manifesto(1, TipoManifesto::Rodoviario, &self.trans_placa);
+                                    self.mensagem_status = format!("Manifesto #{} criado.", m.id);
+                                    self.trans_placa.clear();
+                                    self.salvar_dados();
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                        Self::card_frame().show(ui, |ui| {
+                            egui::Grid::new("grid_systrans").striped(true).num_columns(3).show(ui, |ui| {
+                                ui.strong("ID");
+                                ui.strong("Placa");
+                                ui.strong("Status");
+                                ui.end_row();
+                                for m in self.systrans.manifestos.values() {
+                                    ui.label(format!("#{}", m.id));
+                                    ui.label(&m.placa_veiculo);
+                                    ui.label(format!("{:?}", m.status));
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                    }
+                    Aba::SysCrm => {
+                        ui.heading("SysCrm — Funil de Oportunidades");
+                        ui.add_space(6.0);
+                        Self::card_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Título:");
+                                ui.text_edit_singleline(&mut self.crm_titulo);
+                                ui.label("Valor:");
+                                ui.add(egui::TextEdit::singleline(&mut self.crm_valor).desired_width(80.0));
+                                if ui.add(egui::Button::new("Nova Oportunidade").fill(ACCENT)).clicked() {
+                                    let val = self.crm_valor.parse::<f64>().unwrap_or(0.0);
+                                    match self.syscrm.criar_oportunidade(1, 1, &self.crm_titulo, val) {
+                                        Ok(op) => {
+                                            self.mensagem_status = format!("Oportunidade #{} criada.", op.id);
+                                            self.crm_titulo.clear();
+                                            self.salvar_dados();
+                                        }
+                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                        Self::card_frame().show(ui, |ui| {
+                            egui::Grid::new("grid_syscrm").striped(true).num_columns(4).show(ui, |ui| {
+                                ui.strong("ID");
+                                ui.strong("Título");
+                                ui.strong("Valor");
+                                ui.strong("Estágio");
+                                ui.end_row();
+                                for op in self.syscrm.oportunidades.values() {
+                                    ui.label(format!("#{}", op.id));
+                                    ui.label(&op.titulo);
+                                    ui.label(format!("R$ {:.2}", op.valor_estimado));
+                                    ui.label(format!("{:?}", op.estagio));
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                    }
+                    Aba::Pdv => {
+                        ui.heading("PDV — Frente de Caixa");
+                        ui.add_space(6.0);
+                        Self::card_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.add(egui::Button::new("Abrir Caixa #1").fill(ACCENT)).clicked() {
+                                    let op = self.sessao.as_ref().map(|s| s.login.as_str()).unwrap_or("admin");
+                                    let c = self.pdv.abrir_caixa(op, 100.0);
+                                    self.mensagem_status = format!("Caixa #{} aberto.", c.id);
+                                    self.salvar_dados();
+                                }
+                                ui.label("Item:");
+                                ui.text_edit_singleline(&mut self.pdv_desc);
+                                ui.label("Preço:");
+                                ui.add(egui::TextEdit::singleline(&mut self.pdv_preco).desired_width(60.0));
+                                ui.label("Pago:");
+                                ui.add(egui::TextEdit::singleline(&mut self.pdv_pago).desired_width(60.0));
+                                if ui.add(egui::Button::new("Vender").fill(ACCENT)).clicked() {
+                                    let preco = self.pdv_preco.parse::<f64>().unwrap_or(0.0);
+                                    let pago = self.pdv_pago.parse::<f64>().unwrap_or(0.0);
+                                    match self.pdv.registrar_venda(
+                                        1,
+                                        vec![ItemPdv { produto_id: 1, descricao: self.pdv_desc.clone(), quantidade: 1.0, preco_unitario: preco }],
+                                        FormaPagamento::Dinheiro,
+                                        pago,
+                                    ) {
+                                        Ok(v) => {
+                                            self.mensagem_status = format!("Venda #{} (Troco: R$ {:.2}).", v.id, v.troco);
+                                            self.pdv_desc.clear();
+                                            self.salvar_dados();
+                                        }
+                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                        Self::card_frame().show(ui, |ui| {
+                            egui::Grid::new("grid_pdv").striped(true).num_columns(4).show(ui, |ui| {
+                                ui.strong("Venda");
+                                ui.strong("Total");
+                                ui.strong("Pago");
+                                ui.strong("Troco");
+                                ui.end_row();
+                                for v in &self.pdv.vendas {
+                                    ui.label(format!("#{}", v.id));
+                                    ui.label(format!("R$ {:.2}", v.total));
+                                    ui.label(format!("R$ {:.2}", v.valor_pago));
+                                    ui.label(format!("R$ {:.2}", v.troco));
                                     ui.end_row();
                                 }
                             });
