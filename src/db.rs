@@ -207,6 +207,21 @@ pub fn atualizar_empresa(
     Ok(())
 }
 
+/// Atualiza os dados de um cadastro no PostgreSQL.
+pub fn atualizar_cadastro(
+    client: &mut Client,
+    cadastro_id: i64,
+    tipo_cadastro: i16,
+    nome_razao: &str,
+    documento: &str,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "UPDATE cadastros SET tipo_cadastro = $1, nome_razao = $2, documento = $3 WHERE id = $4",
+        &[&tipo_cadastro, &nome_razao, &documento, &cadastro_id],
+    )?;
+    Ok(())
+}
+
 /// Atualiza o estado ativo/inativo de um cadastro (inativação lógica do Delphi).
 pub fn atualizar_ativo_cadastro(
     client: &mut Client,

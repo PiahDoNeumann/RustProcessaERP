@@ -7,7 +7,7 @@ use std::fs;
 
 use crate::auth::{AuthService, Role, Sessao};
 use crate::db::{
-    atualizar_ativo_cadastro, atualizar_empresa, atualizar_status_duplicata,
+    atualizar_ativo_cadastro, atualizar_cadastro, atualizar_empresa, atualizar_status_duplicata,
     atualizar_status_pedido, conectar_e_migrar, inserir_almoxarifado, inserir_cadastro,
     inserir_duplicata, inserir_empresa, inserir_ordem_servico, inserir_pedido, listar_cadastros,
     listar_empresas, DbConfig,
@@ -93,17 +93,19 @@ pub struct ErpApp {
     mensagem_status: String,
 
     // SysCad
-    syscad_subaba: usize, // 0 = Empresas, 1 = Cadastros
+    syscad_subaba: usize, // 0 = Cadastro Unificado, 1 = Empresas
     emp_drawer_aberto: bool,
     emp_edit_id: Option<u64>,
     cad_drawer_aberto: bool,
+    cad_edit_id: Option<u64>,
     emp_razao: String,
     emp_fantasia: String,
     emp_cnpj: String,
     cad_emp_id: String,
     cad_nome: String,
     cad_doc: String,
-    cad_papel: PapelCadastro,
+    cad_eh_pf: bool,
+    cad_papeis: [bool; 4], // Cliente, Fornecedor, Funcionario, Representante
     cad_filtro: String,
 
     // SysEstq
@@ -210,13 +212,15 @@ impl Default for ErpApp {
             emp_drawer_aberto: false,
             emp_edit_id: None,
             cad_drawer_aberto: false,
+            cad_edit_id: None,
             emp_razao: String::new(),
             emp_fantasia: String::new(),
             emp_cnpj: String::new(),
             cad_emp_id: "1".to_string(),
             cad_nome: String::new(),
             cad_doc: String::new(),
-            cad_papel: PapelCadastro::Cliente,
+            cad_eh_pf: false,
+            cad_papeis: [true, false, false, false],
             cad_filtro: String::new(),
             almox_nome: String::new(),
             mov_prod_id: "1".to_string(),
@@ -438,27 +442,113 @@ impl eframe::App for ErpApp {
                             ui.heading("SysMan + SysCad");
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if self.syscad_subaba == 0 {
-                                    if ui.add(egui::Button::new("+ Nova Empresa").fill(ACCENT)).clicked() {
-                                        self.emp_edit_id = None;
-                                        self.emp_razao.clear();
-                                        self.emp_fantasia.clear();
-                                        self.emp_cnpj.clear();
-                                        self.emp_drawer_aberto = true;
+                                    if ui.add(egui::Button::new("+ Novo Cadastro").fill(ACCENT)).clicked() {
+                                        self.cad_edit_id = None;
+                                        self.cad_nome.clear();
+                                        self.cad_doc.clear();
+                                        self.cad_eh_pf = false;
+                                        self.cad_papeis = [true, false, false, false];
+                                        self.cad_drawer_aberto = true;
                                     }
-                                } else if ui.add(egui::Button::new("+ Novo Cadastro").fill(ACCENT)).clicked() {
-                                    self.cad_nome.clear();
-                                    self.cad_doc.clear();
-                                    self.cad_drawer_aberto = true;
+                                } else if ui.add(egui::Button::new("+ Nova Empresa").fill(ACCENT)).clicked() {
+                                    self.emp_edit_id = None;
+                                    self.emp_razao.clear();
+                                    self.emp_fantasia.clear();
+                                    self.emp_cnpj.clear();
+                                    self.emp_drawer_aberto = true;
                                 }
                             });
                         });
                         ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.syscad_subaba, 0, "Empresas");
-                            ui.selectable_value(&mut self.syscad_subaba, 1, "Cadastro Unificado");
+                            ui.selectable_value(&mut self.syscad_subaba, 0, "Cadastro Unificado");
+                            ui.selectable_value(&mut self.syscad_subaba, 1, "Empresas");
                         });
                         ui.add_space(8.0);
 
                         if self.syscad_subaba == 0 {
+                            Self::card_frame().show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Buscar:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.cad_filtro).hint_text("Nome ou documento...").desired_width(260.0));
+                                });
+                                ui.separator();
+                                let filtro = self.cad_filtro.to_lowercase();
+                                let mut cads_ord: Vec<_> = self.syscad.cadastros.values().cloned().collect();
+                                cads_ord.sort_by_key(|c| c.id);
+                                let mut toggle_id: Option<(u64, bool)> = None;
+                                let mut editar_cad: Option<u64> = None;
+                                egui::Grid::new("grid_syscad").striped(true).num_columns(7).show(ui, |ui| {
+                                    ui.strong("ID");
+                                    ui.strong("Emp");
+                                    ui.strong("Nome/Razão");
+                                    ui.strong("CPF/CNPJ");
+                                    ui.strong("Papéis");
+                                    ui.strong("Status");
+                                    ui.strong("Ações");
+                                    ui.end_row();
+                                    for c in cads_ord {
+                                        if !filtro.is_empty()
+                                            && !c.nome_razao.to_lowercase().contains(&filtro)
+                                            && !c.documento.to_lowercase().contains(&filtro)
+                                        {
+                                            continue;
+                                        }
+                                        let mut papeis_lbl: Vec<&str> = Vec::new();
+                                        if c.papeis.contains(&PapelCadastro::Cliente) { papeis_lbl.push("Cli"); }
+                                        if c.papeis.contains(&PapelCadastro::Fornecedor) { papeis_lbl.push("Forn"); }
+                                        if c.papeis.contains(&PapelCadastro::Funcionario) { papeis_lbl.push("Func"); }
+                                        if c.papeis.contains(&PapelCadastro::Representante) { papeis_lbl.push("Rep"); }
+
+                                        ui.label(format!("#{}", c.id));
+                                        ui.label(format!("{}", c.empresa_id));
+                                        ui.label(&c.nome_razao);
+                                        ui.label(&c.documento);
+                                        ui.label(papeis_lbl.join(", "));
+                                        ui.label(if c.ativo { "Ativo" } else { "Inativo" });
+                                        ui.horizontal(|ui| {
+                                            if ui.button("Editar").clicked() {
+                                                editar_cad = Some(c.id);
+                                            }
+                                            let btn_lbl = if c.ativo { "Inativar" } else { "Reativar" };
+                                            if ui.button(btn_lbl).clicked() {
+                                                toggle_id = Some((c.id, !c.ativo));
+                                            }
+                                        });
+                                        ui.end_row();
+                                    }
+                                });
+                                if let Some(id) = editar_cad {
+                                    if let Some(c) = self.syscad.cadastros.get(&id) {
+                                        self.cad_edit_id = Some(id);
+                                        self.cad_emp_id = c.empresa_id.to_string();
+                                        self.cad_nome = c.nome_razao.clone();
+                                        self.cad_doc = c.documento.clone();
+                                        self.cad_eh_pf = c.documento.len() <= 11;
+                                        self.cad_papeis = [
+                                            c.papeis.contains(&PapelCadastro::Cliente),
+                                            c.papeis.contains(&PapelCadastro::Fornecedor),
+                                            c.papeis.contains(&PapelCadastro::Funcionario),
+                                            c.papeis.contains(&PapelCadastro::Representante),
+                                        ];
+                                        self.cad_drawer_aberto = true;
+                                    }
+                                }
+                                if let Some((id, novo_ativo)) = toggle_id {
+                                    if let Some(c) = self.syscad.cadastros.get_mut(&id) {
+                                        c.ativo = novo_ativo;
+                                    }
+                                    if let Some(client) = self.db_client.as_mut() {
+                                        let _ = atualizar_ativo_cadastro(client, id as i64, novo_ativo);
+                                    }
+                                    self.mensagem_status = format!(
+                                        "Cadastro #{} {}.",
+                                        id,
+                                        if novo_ativo { "reativado" } else { "inativado" }
+                                    );
+                                    self.salvar_dados();
+                                }
+                            });
+                        } else {
                             Self::card_frame().show(ui, |ui| {
                                 let mut empresas_ord: Vec<_> = self.syscad.empresas.values().cloned().collect();
                                 empresas_ord.sort_by_key(|e| e.id);
@@ -484,57 +574,6 @@ impl eframe::App for ErpApp {
                                     self.emp_razao = razao;
                                     self.emp_cnpj = cnpj;
                                     self.emp_drawer_aberto = true;
-                                }
-                            });
-                        } else {
-                            Self::card_frame().show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label("Buscar:");
-                                    ui.add(egui::TextEdit::singleline(&mut self.cad_filtro).hint_text("Nome ou documento...").desired_width(260.0));
-                                });
-                                ui.separator();
-                                let filtro = self.cad_filtro.to_lowercase();
-                                let mut toggle_id: Option<(u64, bool)> = None;
-                                egui::Grid::new("grid_syscad").striped(true).num_columns(6).show(ui, |ui| {
-                                    ui.strong("ID");
-                                    ui.strong("Emp");
-                                    ui.strong("Nome/Razão");
-                                    ui.strong("Documento");
-                                    ui.strong("Status");
-                                    ui.strong("Ação");
-                                    ui.end_row();
-                                    for c in self.syscad.cadastros.values() {
-                                        if !filtro.is_empty()
-                                            && !c.nome_razao.to_lowercase().contains(&filtro)
-                                            && !c.documento.to_lowercase().contains(&filtro)
-                                        {
-                                            continue;
-                                        }
-                                        ui.label(format!("#{}", c.id));
-                                        ui.label(format!("{}", c.empresa_id));
-                                        ui.label(&c.nome_razao);
-                                        ui.label(&c.documento);
-                                        ui.label(if c.ativo { "Ativo" } else { "Inativo" });
-                                        let btn_lbl = if c.ativo { "Inativar" } else { "Reativar" };
-                                        if ui.button(btn_lbl).clicked() {
-                                            toggle_id = Some((c.id, !c.ativo));
-                                        }
-                                        ui.end_row();
-                                    }
-                                });
-                                if let Some((id, novo_ativo)) = toggle_id {
-                                    if let Some(c) = self.syscad.cadastros.get_mut(&id) {
-                                        c.ativo = novo_ativo;
-                                    }
-                                    if let Some(client) = self.db_client.as_mut() {
-                                        let _ = atualizar_ativo_cadastro(client, id as i64, novo_ativo);
-                                    }
-                                    self.mensagem_status = format!(
-                                        "Cadastro #{} {}.",
-                                        id,
-                                        if novo_ativo { "reativado" } else { "inativado" }
-                                    );
-                                    self.salvar_dados();
                                 }
                             });
                         }
@@ -1130,45 +1169,73 @@ impl eframe::App for ErpApp {
                         .show(ui, |ui| {
                             ui.set_min_size(Vec2::new(width - 40.0, screen.height() - 40.0));
                             ui.set_max_width(width - 40.0);
-                            ui.heading("Novo Cadastro");
+                            ui.heading(if self.cad_edit_id.is_some() { "Editar Cadastro" } else { "Novo Cadastro" });
                             ui.separator();
                             ui.add_space(8.0);
                             ui.label("Empresa ID:");
                             ui.add(egui::TextEdit::singleline(&mut self.cad_emp_id).desired_width(ui.available_width()));
                             ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Tipo:");
+                                ui.radio_value(&mut self.cad_eh_pf, false, "Pessoa Jurídica (CNPJ)");
+                                ui.radio_value(&mut self.cad_eh_pf, true, "Pessoa Física (CPF)");
+                            });
+                            ui.add_space(6.0);
                             ui.label("Nome / Razão Social:");
                             ui.add(egui::TextEdit::singleline(&mut self.cad_nome).hint_text("Nome completo ou razão social").desired_width(ui.available_width()));
                             ui.add_space(6.0);
-                            ui.label("CPF / CNPJ:");
+                            ui.label(if self.cad_eh_pf { "CPF:" } else { "CNPJ:" });
                             ui.add(egui::TextEdit::singleline(&mut self.cad_doc).hint_text("Somente números").desired_width(ui.available_width()));
-                            ui.add_space(6.0);
-                            ui.label("Papel:");
-                            egui::ComboBox::from_id_salt("papel_cb_drawer")
-                                .selected_text(format!("{:?}", self.cad_papel))
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.cad_papel, PapelCadastro::Cliente, "Cliente");
-                                    ui.selectable_value(&mut self.cad_papel, PapelCadastro::Fornecedor, "Fornecedor");
-                                    ui.selectable_value(&mut self.cad_papel, PapelCadastro::Funcionario, "Funcionário");
-                                    ui.selectable_value(&mut self.cad_papel, PapelCadastro::Representante, "Representante");
-                                });
+                            ui.add_space(8.0);
+                            ui.label("Papéis (mesmo CPF/CNPJ pode acumular papéis):");
+                            ui.checkbox(&mut self.cad_papeis[0], "Cliente");
+                            ui.checkbox(&mut self.cad_papeis[1], "Fornecedor");
+                            ui.checkbox(&mut self.cad_papeis[2], "Funcionário");
+                            ui.checkbox(&mut self.cad_papeis[3], "Representante");
                             ui.add_space(16.0);
                             ui.horizontal(|ui| {
-                                if ui.add(egui::Button::new("Salvar").fill(ACCENT)).clicked() {
-                                    let eid = self.cad_emp_id.parse::<u64>().unwrap_or(1);
-                                    match self.syscad.criar_cadastro(eid, &self.cad_nome, &self.cad_doc, vec![self.cad_papel]) {
-                                        Ok(c) => {
-                                            if let Some(client) = self.db_client.as_mut() {
-                                                let _ = inserir_cadastro(client, eid as i64, &c.nome_razao, &c.documento);
-                                            }
-                                            self.mensagem_status = format!("Cadastro #{} criado.", c.id);
-                                            self.cad_drawer_aberto = false;
-                                            self.salvar_dados();
+                                let lbl = if self.cad_edit_id.is_some() { "Salvar Alteração" } else { "Salvar" };
+                                if ui.add(egui::Button::new(lbl).fill(ACCENT)).clicked() {
+                                    let mut papeis = Vec::new();
+                                    if self.cad_papeis[0] { papeis.push(PapelCadastro::Cliente); }
+                                    if self.cad_papeis[1] { papeis.push(PapelCadastro::Fornecedor); }
+                                    if self.cad_papeis[2] { papeis.push(PapelCadastro::Funcionario); }
+                                    if self.cad_papeis[3] { papeis.push(PapelCadastro::Representante); }
+                                    let tcad: i16 = if self.cad_eh_pf { 1 } else { 0 };
+
+                                    if self.cad_nome.trim().is_empty() || self.cad_doc.trim().is_empty() || papeis.is_empty() {
+                                        self.mensagem_status = "Preencha Nome, Documento e ao menos 1 papel.".to_string();
+                                    } else if let Some(cid) = self.cad_edit_id {
+                                        if let Some(c) = self.syscad.cadastros.get_mut(&cid) {
+                                            c.nome_razao = self.cad_nome.trim().to_string();
+                                            c.documento = self.cad_doc.trim().to_string();
+                                            c.papeis = papeis.into_iter().collect();
                                         }
-                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                        if let Some(client) = self.db_client.as_mut() {
+                                            let _ = atualizar_cadastro(client, cid as i64, tcad, self.cad_nome.trim(), self.cad_doc.trim());
+                                        }
+                                        self.mensagem_status = format!("Cadastro #{} atualizado.", cid);
+                                        self.cad_edit_id = None;
+                                        self.cad_drawer_aberto = false;
+                                        self.salvar_dados();
+                                    } else {
+                                        let eid = self.cad_emp_id.parse::<u64>().unwrap_or(1);
+                                        match self.syscad.criar_cadastro(eid, self.cad_nome.trim(), self.cad_doc.trim(), papeis) {
+                                            Ok(c) => {
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    let _ = inserir_cadastro(client, eid as i64, &c.nome_razao, &c.documento);
+                                                }
+                                                self.mensagem_status = format!("Cadastro #{} criado.", c.id);
+                                                self.cad_drawer_aberto = false;
+                                                self.salvar_dados();
+                                            }
+                                            Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                        }
                                     }
                                 }
                                 if ui.button("Fechar").clicked() {
                                     self.cad_drawer_aberto = false;
+                                    self.cad_edit_id = None;
                                 }
                             });
                         });
