@@ -1,0 +1,176 @@
+//! Módulo `SysFat` + `SysBcCx` migrado do DelphiProcessaERP:
+//! Duplicatas (`DUPLICATAS`) e Lançamentos Financeiros / Previsões (`CONTAS_LANCAMENTOS`).
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StatusDuplicata {
+    Aberta,
+    Paga,
+    Cancelada,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TipoLancamento {
+    Efetivo,
+    Previsao, // atPrevision: apagado e recriado a cada mudança no pedido/OS
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NaturezaLancamento {
+    Credito,
+    Debito,
+}
+
+/// Título a receber gerado no faturamento (`DUPLICATAS`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Duplicata {
+    pub id: u64,
+    pub empresa_id: u64,
+    pub pedido_id: u64,
+    pub cadastro_id: u64,
+    pub numero_parcela: u32,
+    pub valor: f64,
+    pub status: StatusDuplicata,
+}
+
+/// Movimento financeiro em conta (`CONTAS_LANCAMENTOS` / `TAccount`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LancamentoConta {
+    pub id: u64,
+    pub empresa_id: u64,
+    pub conta_id: u64,
+    pub pedido_id: Option<u64>,
+    pub tipo: TipoLancamento,
+    pub natureza: NaturezaLancamento,
+    pub valor: f64,
+    pub historico: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SysFinError {
+    DuplicataNaoEncontrada,
+    DuplicataJaLiquidada,
+    ValorInvalido,
+}
+
+/// Serviço `SysFat` + `SysBcCx` em memória (serializável).
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct SysFinService {
+    next_dup_id: u64,
+    next_lanc_id: u64,
+    pub duplicatas: HashMap<u64, Duplicata>,
+    pub lancamentos: Vec<LancamentoConta>,
+}
+
+impl SysFinService {
+    pub fn new() -> Self {
+        Self {
+            next_dup_id: 1,
+            next_lanc_id: 1,
+            ..Default::default()
+        }
+    }
+
+    pub fn emitir_duplicata(
+        &mut self,
+        empresa_id: u64,
+        pedido_id: u64,
+        cadastro_id: u64,
+        numero_parcela: u32,
+        valor: f64,
+    ) -> Result<Duplicata, SysFinError> {
+        if valor <= 0.0 {
+            return Err(SysFinError::ValorInvalido);
+        }
+        let id = self.next_dup_id;
+        self.next_dup_id += 1;
+        let dup = Duplicata {
+            id,
+            empresa_id,
+            pedido_id,
+            cadastro_id,
+            numero_parcela,
+            valor,
+            status: StatusDuplicata::Aberta,
+        };
+        self.duplicatas.insert(id, dup.clone());
+        Ok(dup)
+    }
+
+    /// Baixa uma duplicata aberta e gera o lançamento efetivo na conta.
+    pub fn baixar_duplicata(
+        &mut self,
+        duplicata_id: u64,
+        conta_id: u64,
+    ) -> Result<LancamentoConta, SysFinError> {
+        let dup = self
+            .duplicatas
+            .get_mut(&duplicata_id)
+            .ok_or(SysFinError::DuplicataNaoEncontrada)?;
+        if dup.status != StatusDuplicata::Aberta {
+            return Err(SysFinError::DuplicataJaLiquidada);
+        }
+        dup.status = StatusDuplicata::Paga;
+
+        let lanc_id = self.next_lanc_id;
+        self.next_lanc_id += 1;
+        let lanc = LancamentoConta {
+            id: lanc_id,
+            empresa_id: dup.empresa_id,
+            conta_id,
+            pedido_id: Some(dup.pedido_id),
+            tipo: TipoLancamento::Efetivo,
+            natureza: NaturezaLancamento::Credito,
+            valor: dup.valor,
+            historico: format!("Baixa duplicata #{} (Pedido #{})", dup.id, dup.pedido_id),
+        };
+        self.lancamentos.push(lanc.clone());
+        Ok(lanc)
+    }
+
+    /// Recria a previsão financeira (`atPrevision`) vinculada a um pedido.
+    pub fn atualizar_previsao_pedido(
+        &mut self,
+        empresa_id: u64,
+        conta_id: u64,
+        pedido_id: u64,
+        valor: f64,
+    ) {
+        self.lancamentos.retain(|l| {
+            !(l.pedido_id == Some(pedido_id) && l.tipo == TipoLancamento::Previsao)
+        });
+        if valor > 0.0 {
+            let lanc_id = self.next_lanc_id;
+            self.next_lanc_id += 1;
+            self.lancamentos.push(LancamentoConta {
+                id: lanc_id,
+                empresa_id,
+                conta_id,
+                pedido_id: Some(pedido_id),
+                tipo: TipoLancamento::Previsao,
+                natureza: NaturezaLancamento::Credito,
+                valor,
+                historico: format!("Previsão Pedido #{}", pedido_id),
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emite_e_baixa_duplicata_gerando_lancamento_efetivo() {
+        let mut fin = SysFinService::new();
+        fin.atualizar_previsao_pedido(1, 1, 99, 250.0);
+        assert_eq!(fin.lancamentos.len(), 1);
+
+        let dup = fin.emitir_duplicata(1, 99, 10, 1, 250.0).unwrap();
+        let lanc = fin.baixar_duplicata(dup.id, 1).unwrap();
+        assert_eq!(lanc.tipo, TipoLancamento::Efetivo);
+        assert_eq!(fin.duplicatas.get(&dup.id).unwrap().status, StatusDuplicata::Paga);
+    }
+}

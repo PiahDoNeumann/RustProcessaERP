@@ -1,0 +1,147 @@
+//! Módulo `SysSrv` migrado do DelphiProcessaERP:
+//! Ordens de Serviço (`ORDENS_SERVICOS` / `TServiceOrder`) e Insumos (`INSUMOS` / `TInsumo`).
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StatusOrdemServico {
+    Aberta,
+    EmExecucao,
+    Concluida,
+    Faturada,
+    Cancelada,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TipoInsumo {
+    Material,
+    MaoDeObra,
+    Servico,
+}
+
+/// Insumo consumido por um item de OS (`INSUMOS` / `TInsumo`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InsumoOS {
+    pub descricao: String,
+    pub tipo: TipoInsumo,
+    pub quantidade: f64,
+    pub custo_unitario: f64,
+}
+
+impl InsumoOS {
+    pub fn total(&self) -> f64 {
+        self.quantidade * self.custo_unitario
+    }
+}
+
+/// Ordem de Serviço (`ORDENS_SERVICOS` / `TServiceOrder`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrdemServico {
+    pub id: u64,
+    pub empresa_id: u64,
+    pub cadastro_id: u64,
+    pub descricao_problema: String,
+    pub status: StatusOrdemServico,
+    pub insumos: Vec<InsumoOS>,
+    pub historico_status: Vec<StatusOrdemServico>,
+}
+
+impl OrdemServico {
+    pub fn custo_total(&self) -> f64 {
+        self.insumos.iter().map(|i| i.total()).sum()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SysSrvError {
+    OsNaoEncontrada,
+    TransicaoInvalida,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct SysSrvService {
+    next_id: u64,
+    pub ordens: HashMap<u64, OrdemServico>,
+}
+
+impl SysSrvService {
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            ..Default::default()
+        }
+    }
+
+    pub fn abrir_os(
+        &mut self,
+        empresa_id: u64,
+        cadastro_id: u64,
+        descricao_problema: &str,
+    ) -> OrdemServico {
+        let id = self.next_id;
+        self.next_id += 1;
+        let os = OrdemServico {
+            id,
+            empresa_id,
+            cadastro_id,
+            descricao_problema: descricao_problema.to_string(),
+            status: StatusOrdemServico::Aberta,
+            insumos: Vec::new(),
+            historico_status: vec![StatusOrdemServico::Aberta],
+        };
+        self.ordens.insert(id, os.clone());
+        os
+    }
+
+    pub fn adicionar_insumo(&mut self, os_id: u64, insumo: InsumoOS) -> Result<(), SysSrvError> {
+        let os = self.ordens.get_mut(&os_id).ok_or(SysSrvError::OsNaoEncontrada)?;
+        os.insumos.push(insumo);
+        Ok(())
+    }
+
+    pub fn avancar_status(&mut self, os_id: u64, novo: StatusOrdemServico) -> Result<(), SysSrvError> {
+        let os = self.ordens.get_mut(&os_id).ok_or(SysSrvError::OsNaoEncontrada)?;
+        let valido = matches!(
+            (os.status, novo),
+            (StatusOrdemServico::Aberta, StatusOrdemServico::EmExecucao)
+                | (StatusOrdemServico::EmExecucao, StatusOrdemServico::Concluida)
+                | (StatusOrdemServico::Concluida, StatusOrdemServico::Faturada)
+                | (_, StatusOrdemServico::Cancelada)
+        );
+        if !valido {
+            return Err(SysSrvError::TransicaoInvalida);
+        }
+        os.status = novo;
+        os.historico_status.push(novo);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ciclo_ordem_servico_com_insumos() {
+        let mut srv = SysSrvService::new();
+        let os = srv.abrir_os(1, 20, "Manutenção preventiva");
+        srv.adicionar_insumo(
+            os.id,
+            InsumoOS {
+                descricao: "Hora técnica".into(),
+                tipo: TipoInsumo::MaoDeObra,
+                quantidade: 2.0,
+                custo_unitario: 120.0,
+            },
+        )
+        .unwrap();
+        srv.avancar_status(os.id, StatusOrdemServico::EmExecucao).unwrap();
+        srv.avancar_status(os.id, StatusOrdemServico::Concluida).unwrap();
+
+        let salva = srv.ordens.get(&os.id).unwrap();
+        assert_eq!(salva.custo_total(), 240.0);
+        assert_eq!(salva.status, StatusOrdemServico::Concluida);
+        assert_eq!(salva.historico_status.len(), 3);
+    }
+}

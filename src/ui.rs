@@ -1,107 +1,180 @@
-//! Interface gráfica nativa em egui inspirada no visual limpo e escuro do ZapFast.
+//! Interface gráfica nativa em egui inspirada no visual limpo e escuro do ZapFast,
+//! conectada aos módulos reais migrados do DelphiProcessaERP.
 
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
 use std::fs;
 
 use crate::auth::{AuthService, Role, Sessao};
-use crate::cadastros::CadastroService;
-use crate::operacoes::OperacaoService;
+use crate::syscad::{PapelCadastro, SysCadService};
+use crate::sysctb::SysCtbService;
+use crate::sysestq::{SysEstqService, TipoMovimentacaoEstoque, TipoOperacaoEstoque};
+use crate::sysfin::SysFinService;
+use crate::sysped::{ItemPedidoComercial, ParcelaPedido, SysPedService, TipoPedido};
+use crate::syssrv::{InsumoOS, StatusOrdemServico, SysSrvService, TipoInsumo};
 use crate::updater::{check_for_updates, github_latest_release_url, UpdateStatus, CURRENT_VERSION};
 
 const ACCENT: Color32 = Color32::from_rgb(0, 168, 132);
 const BG_DARK: Color32 = Color32::from_rgb(17, 27, 33);
 const BG_PANEL: Color32 = Color32::from_rgb(32, 44, 51);
 const TEXT_MUTED: Color32 = Color32::from_rgb(134, 150, 160);
+const DATA_FILE: &str = "erp_data.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Aba {
-    Clientes,
-    Produtos,
-    Fornecedores,
-    Pedidos,
-    Relatorio,
+    SysCad,
+    SysEstq,
+    SysPed,
+    SysFin,
+    SysSrv,
+    SysCtb,
     Atualizacoes,
+}
+
+#[derive(Serialize)]
+struct PersistenciaDadosRef<'a> {
+    syscad: &'a SysCadService,
+    sysestq: &'a SysEstqService,
+    sysped: &'a SysPedService,
+    sysfin: &'a SysFinService,
+    syssrv: &'a SysSrvService,
+    sysctb: &'a SysCtbService,
+}
+
+#[derive(Deserialize)]
+struct PersistenciaDados {
+    syscad: SysCadService,
+    sysestq: SysEstqService,
+    sysped: SysPedService,
+    sysfin: SysFinService,
+    syssrv: SysSrvService,
+    sysctb: SysCtbService,
 }
 
 pub struct ErpApp {
     auth: AuthService,
     sessao: Option<Sessao>,
-    cadastros: CadastroService,
-    operacoes: OperacaoService,
+    syscad: SysCadService,
+    sysestq: SysEstqService,
+    sysped: SysPedService,
+    sysfin: SysFinService,
+    syssrv: SysSrvService,
+    sysctb: SysCtbService,
     aba_ativa: Aba,
     tema_aplicado: bool,
 
-    // Campos de login
     login_usuario: String,
     login_senha: String,
     mensagem_status: String,
 
-    // Campos de cadastro rápido
-    cliente_nome: String,
-    cliente_doc: String,
-    produto_sku: String,
-    produto_desc: String,
-    produto_preco: String,
-    produto_estoque: String,
-    forn_razao: String,
-    forn_doc: String,
+    // SysCad
+    emp_razao: String,
+    emp_cnpj: String,
+    cad_emp_id: String,
+    cad_nome: String,
+    cad_doc: String,
+    cad_papel: PapelCadastro,
 
-    // Campos de pedido
-    pedido_cliente_id: String,
-    pedido_produto_id: String,
-    pedido_qtd: String,
-}
+    // SysEstq
+    almox_nome: String,
+    mov_prod_id: String,
+    mov_almox_id: String,
+    mov_qtd: String,
 
-const DATA_FILE: &str = "erp_data.json";
+    // SysPed
+    ped_cad_id: String,
+    ped_prod_id: String,
+    ped_qtd: String,
+    ped_valor: String,
 
-#[derive(Serialize)]
-struct PersistenciaDadosRef<'a> {
-    cadastros: &'a CadastroService,
-    operacoes: &'a OperacaoService,
-}
+    // SysFin
+    fin_ped_id: String,
+    fin_cad_id: String,
+    fin_valor: String,
 
-#[derive(Deserialize)]
-struct PersistenciaDados {
-    cadastros: CadastroService,
-    operacoes: OperacaoService,
+    // SysSrv
+    os_cad_id: String,
+    os_desc: String,
+
+    // SysCtb
+    ctb_codigo: String,
+    ctb_desc: String,
 }
 
 impl Default for ErpApp {
     fn default() -> Self {
         let mut auth = AuthService::new();
         let _ = auth.cadastrar_usuario("admin", "1234", Role::Admin);
-        let (cadastros, operacoes) = fs::read_to_string(DATA_FILE)
+        let dados = fs::read_to_string(DATA_FILE)
             .ok()
-            .and_then(|s| serde_json::from_str::<PersistenciaDados>(&s).ok())
-            .map(|d| (d.cadastros, d.operacoes))
-            .unwrap_or_else(|| (CadastroService::new(), OperacaoService::new()));
+            .and_then(|s| serde_json::from_str::<PersistenciaDados>(&s).ok());
+
+        let (syscad, sysestq, sysped, sysfin, syssrv, sysctb) = match dados {
+            Some(d) => (d.syscad, d.sysestq, d.sysped, d.sysfin, d.syssrv, d.sysctb),
+            None => (
+                SysCadService::new(),
+                SysEstqService::new(),
+                SysPedService::new(),
+                SysFinService::new(),
+                SysSrvService::new(),
+                SysCtbService::new(),
+            ),
+        };
+
         Self {
             auth,
             sessao: None,
-            cadastros,
-            operacoes,
-            aba_ativa: Aba::Clientes,
+            syscad,
+            sysestq,
+            sysped,
+            sysfin,
+            syssrv,
+            sysctb,
+            aba_ativa: Aba::SysCad,
             tema_aplicado: false,
             login_usuario: "admin".to_string(),
             login_senha: String::new(),
             mensagem_status: "Pronto para operar.".to_string(),
-            cliente_nome: String::new(),
-            cliente_doc: String::new(),
-            produto_sku: String::new(),
-            produto_desc: String::new(),
-            produto_preco: "0.00".to_string(),
-            produto_estoque: "0".to_string(),
-            forn_razao: String::new(),
-            forn_doc: String::new(),
-            pedido_cliente_id: "1".to_string(),
-            pedido_produto_id: "1".to_string(),
-            pedido_qtd: "1".to_string(),
+            emp_razao: String::new(),
+            emp_cnpj: String::new(),
+            cad_emp_id: "1".to_string(),
+            cad_nome: String::new(),
+            cad_doc: String::new(),
+            cad_papel: PapelCadastro::Cliente,
+            almox_nome: String::new(),
+            mov_prod_id: "1".to_string(),
+            mov_almox_id: "1".to_string(),
+            mov_qtd: "1".to_string(),
+            ped_cad_id: "1".to_string(),
+            ped_prod_id: "1".to_string(),
+            ped_qtd: "1".to_string(),
+            ped_valor: "100.00".to_string(),
+            fin_ped_id: "1".to_string(),
+            fin_cad_id: "1".to_string(),
+            fin_valor: "100.00".to_string(),
+            os_cad_id: "1".to_string(),
+            os_desc: String::new(),
+            ctb_codigo: String::new(),
+            ctb_desc: String::new(),
         }
     }
 }
 
 impl ErpApp {
+    fn salvar_dados(&self) {
+        let dados = PersistenciaDadosRef {
+            syscad: &self.syscad,
+            sysestq: &self.sysestq,
+            sysped: &self.sysped,
+            sysfin: &self.sysfin,
+            syssrv: &self.syssrv,
+            sysctb: &self.sysctb,
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&dados) {
+            let _ = fs::write(DATA_FILE, json);
+        }
+    }
+
     fn aplicar_tema(&mut self, ctx: &egui::Context) {
         if self.tema_aplicado {
             return;
@@ -125,16 +198,6 @@ impl ErpApp {
         ctx.set_style(style);
 
         self.tema_aplicado = true;
-    }
-
-    fn salvar_dados(&self) {
-        let dados = PersistenciaDadosRef {
-            cadastros: &self.cadastros,
-            operacoes: &self.operacoes,
-        };
-        if let Ok(json) = serde_json::to_string_pretty(&dados) {
-            let _ = fs::write(DATA_FILE, json);
-        }
     }
 
     fn card_frame() -> egui::Frame {
@@ -238,11 +301,12 @@ impl eframe::App for ErpApp {
                 ui.add_space(8.0);
 
                 let nav = [
-                    (Aba::Clientes, "Clientes"),
-                    (Aba::Produtos, "Produtos"),
-                    (Aba::Fornecedores, "Fornecedores"),
-                    (Aba::Pedidos, "Pedidos"),
-                    (Aba::Relatorio, "Relatório"),
+                    (Aba::SysCad, "Cadastros (SysCad)"),
+                    (Aba::SysEstq, "Estoque (SysEstq)"),
+                    (Aba::SysPed, "Pedidos (SysPed)"),
+                    (Aba::SysFin, "Financeiro (SysFin)"),
+                    (Aba::SysSrv, "Serviços (SysSrv)"),
+                    (Aba::SysCtb, "Contábil (SysCtb)"),
                     (Aba::Atualizacoes, "Atualizações"),
                 ];
                 for (aba, label) in nav {
@@ -280,24 +344,50 @@ impl eframe::App for ErpApp {
             )
             .show(ctx, |ui| {
                 match self.aba_ativa {
-                    Aba::Clientes => {
-                        ui.heading("Clientes");
+                    Aba::SysCad => {
+                        ui.heading("SysMan + SysCad — Empresas e Cadastro Unificado");
                         ui.add_space(6.0);
                         Self::card_frame().show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                ui.label("Empresa:");
+                                ui.text_edit_singleline(&mut self.emp_razao);
+                                ui.label("CNPJ:");
+                                ui.text_edit_singleline(&mut self.emp_cnpj);
+                                if ui.add(egui::Button::new("Criar Empresa").fill(ACCENT)).clicked() {
+                                    match self.syscad.criar_empresa(&self.emp_razao, &self.emp_cnpj) {
+                                        Ok(e) => {
+                                            self.mensagem_status = format!("Empresa #{} criada.", e.id);
+                                            self.emp_razao.clear();
+                                            self.emp_cnpj.clear();
+                                            self.salvar_dados();
+                                        }
+                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                    }
+                                }
+                            });
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("Emp ID:");
+                                ui.add(egui::TextEdit::singleline(&mut self.cad_emp_id).desired_width(40.0));
                                 ui.label("Nome:");
-                                ui.text_edit_singleline(&mut self.cliente_nome);
-                                ui.label("Documento:");
-                                ui.text_edit_singleline(&mut self.cliente_doc);
-                                if ui
-                                    .add(egui::Button::new("Adicionar").fill(ACCENT))
-                                    .clicked()
-                                {
-                                    match self.cadastros.criar_cliente(&self.cliente_nome, &self.cliente_doc) {
+                                ui.text_edit_singleline(&mut self.cad_nome);
+                                ui.label("Doc:");
+                                ui.text_edit_singleline(&mut self.cad_doc);
+                                egui::ComboBox::from_id_salt("papel_cb")
+                                    .selected_text(format!("{:?}", self.cad_papel))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.cad_papel, PapelCadastro::Cliente, "Cliente");
+                                        ui.selectable_value(&mut self.cad_papel, PapelCadastro::Fornecedor, "Fornecedor");
+                                        ui.selectable_value(&mut self.cad_papel, PapelCadastro::Funcionario, "Funcionário");
+                                        ui.selectable_value(&mut self.cad_papel, PapelCadastro::Representante, "Representante");
+                                    });
+                                if ui.add(egui::Button::new("Adicionar Cadastro").fill(ACCENT)).clicked() {
+                                    let eid = self.cad_emp_id.parse::<u64>().unwrap_or(1);
+                                    match self.syscad.criar_cadastro(eid, &self.cad_nome, &self.cad_doc, vec![self.cad_papel]) {
                                         Ok(c) => {
-                                            self.mensagem_status = format!("Cliente #{} criado.", c.id);
-                                            self.cliente_nome.clear();
-                                            self.cliente_doc.clear();
+                                            self.mensagem_status = format!("Cadastro #{} criado.", c.id);
+                                            self.cad_nome.clear();
+                                            self.cad_doc.clear();
                                             self.salvar_dados();
                                         }
                                         Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
@@ -305,55 +395,122 @@ impl eframe::App for ErpApp {
                                 }
                             });
                         });
-                        ui.add_space(12.0);
+                        ui.add_space(10.0);
                         Self::card_frame().show(ui, |ui| {
-                            egui::Grid::new("grid_clientes").striped(true).num_columns(4).show(ui, |ui| {
+                            egui::Grid::new("grid_syscad").striped(true).num_columns(5).show(ui, |ui| {
                                 ui.strong("ID");
-                                ui.strong("Nome");
+                                ui.strong("Emp");
+                                ui.strong("Nome/Razão");
                                 ui.strong("Documento");
-                                ui.strong("Status");
+                                ui.strong("Papéis");
                                 ui.end_row();
-                                for c in self.cadastros.clientes.values() {
+                                for c in self.syscad.cadastros.values() {
                                     ui.label(format!("#{}", c.id));
-                                    ui.label(&c.nome);
+                                    ui.label(format!("{}", c.empresa_id));
+                                    ui.label(&c.nome_razao);
                                     ui.label(&c.documento);
-                                    ui.label(if c.ativo { "Ativo" } else { "Inativo" });
+                                    ui.label(format!("{:?}", c.papeis));
                                     ui.end_row();
                                 }
                             });
                         });
                     }
-                    Aba::Produtos => {
-                        ui.heading("Produtos");
+                    Aba::SysEstq => {
+                        ui.heading("SysEstq — Almoxarifados e 5 Saldos");
                         ui.add_space(6.0);
                         Self::card_frame().show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label("SKU:");
-                                ui.text_edit_singleline(&mut self.produto_sku);
-                                ui.label("Descrição:");
-                                ui.text_edit_singleline(&mut self.produto_desc);
+                                ui.label("Novo Almoxarifado:");
+                                ui.text_edit_singleline(&mut self.almox_nome);
+                                if ui.add(egui::Button::new("Criar").fill(ACCENT)).clicked() {
+                                    let a = self.sysestq.criar_almoxarifado(1, &self.almox_nome);
+                                    self.mensagem_status = format!("Almoxarifado #{} criado.", a.id);
+                                    self.almox_nome.clear();
+                                    self.salvar_dados();
+                                }
                             });
+                            ui.separator();
                             ui.horizontal(|ui| {
-                                ui.label("Preço:");
-                                ui.text_edit_singleline(&mut self.produto_preco);
-                                ui.label("Estoque:");
-                                ui.text_edit_singleline(&mut self.produto_estoque);
-                                if ui
-                                    .add(egui::Button::new("Adicionar").fill(ACCENT))
-                                    .clicked()
-                                {
-                                    let preco = self.produto_preco.parse::<f64>().unwrap_or(-1.0);
-                                    let est = self.produto_estoque.parse::<u32>().unwrap_or(0);
-                                    match self.cadastros.criar_produto(
-                                        &self.produto_sku,
-                                        &self.produto_desc,
-                                        preco,
-                                        est,
+                                ui.label("Prod ID:");
+                                ui.add(egui::TextEdit::singleline(&mut self.mov_prod_id).desired_width(50.0));
+                                ui.label("Almox ID:");
+                                ui.add(egui::TextEdit::singleline(&mut self.mov_almox_id).desired_width(50.0));
+                                ui.label("Qtd:");
+                                ui.add(egui::TextEdit::singleline(&mut self.mov_qtd).desired_width(60.0));
+                                if ui.add(egui::Button::new("Entrada Física").fill(ACCENT)).clicked() {
+                                    let pid = self.mov_prod_id.parse::<u64>().unwrap_or(1);
+                                    let aid = self.mov_almox_id.parse::<u64>().unwrap_or(1);
+                                    let qtd = self.mov_qtd.parse::<f64>().unwrap_or(0.0);
+                                    let tipo = TipoMovimentacaoEstoque {
+                                        codigo: "ENT".into(),
+                                        descricao: "Entrada".into(),
+                                        op_fisico: TipoOperacaoEstoque::Soma,
+                                        op_reserva: TipoOperacaoEstoque::Nenhuma,
+                                        op_garantia: TipoOperacaoEstoque::Nenhuma,
+                                        op_quarentena: TipoOperacaoEstoque::Nenhuma,
+                                        op_pedido_aberto: TipoOperacaoEstoque::Nenhuma,
+                                    };
+                                    match self.sysestq.movimentar(pid, aid, qtd, &tipo) {
+                                        Ok(()) => {
+                                            self.mensagem_status = "Movimentação registrada.".to_string();
+                                            self.salvar_dados();
+                                        }
+                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                        Self::card_frame().show(ui, |ui| {
+                            egui::Grid::new("grid_sysestq").striped(true).num_columns(6).show(ui, |ui| {
+                                ui.strong("Prod/Almox");
+                                ui.strong("Físico");
+                                ui.strong("Reserva");
+                                ui.strong("Garantia");
+                                ui.strong("Quarentena");
+                                ui.strong("Ped. Aberto");
+                                ui.end_row();
+                                for ((pid, aid), s) in &self.sysestq.saldos_almox {
+                                    let ped_ab = self.sysestq.saldos_gerais.get(pid).map(|g| g.pedido_aberto).unwrap_or(0.0);
+                                    ui.label(format!("P{} / A{}", pid, aid));
+                                    ui.label(format!("{:.2}", s.fisico));
+                                    ui.label(format!("{:.2}", s.reserva));
+                                    ui.label(format!("{:.2}", s.garantia));
+                                    ui.label(format!("{:.2}", s.quarentena));
+                                    ui.label(format!("{:.2}", ped_ab));
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                    }
+                    Aba::SysPed => {
+                        ui.heading("SysPed — Pedidos Comerciais");
+                        ui.add_space(6.0);
+                        Self::card_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Cad ID:");
+                                ui.add(egui::TextEdit::singleline(&mut self.ped_cad_id).desired_width(50.0));
+                                ui.label("Prod ID:");
+                                ui.add(egui::TextEdit::singleline(&mut self.ped_prod_id).desired_width(50.0));
+                                ui.label("Qtd:");
+                                ui.add(egui::TextEdit::singleline(&mut self.ped_qtd).desired_width(50.0));
+                                ui.label("Valor:");
+                                ui.add(egui::TextEdit::singleline(&mut self.ped_valor).desired_width(70.0));
+                                if ui.add(egui::Button::new("Novo Pedido").fill(ACCENT)).clicked() {
+                                    let cid = self.ped_cad_id.parse::<u64>().unwrap_or(1);
+                                    let pid = self.ped_prod_id.parse::<u64>().unwrap_or(1);
+                                    let qtd = self.ped_qtd.parse::<f64>().unwrap_or(1.0);
+                                    let val = self.ped_valor.parse::<f64>().unwrap_or(0.0);
+                                    let op = self.sessao.as_ref().map(|s| s.login.as_str()).unwrap_or("admin");
+                                    match self.sysped.criar_pedido(
+                                        1,
+                                        cid,
+                                        TipoPedido::Venda,
+                                        vec![ItemPedidoComercial { produto_id: pid, quantidade: qtd, valor_unitario: val, desconto: 0.0 }],
+                                        op,
                                     ) {
                                         Ok(p) => {
-                                            self.mensagem_status = format!("Produto #{} criado.", p.id);
-                                            self.produto_sku.clear();
-                                            self.produto_desc.clear();
+                                            self.mensagem_status = format!("Pedido #{} criado.", p.id);
                                             self.salvar_dados();
                                         }
                                         Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
@@ -361,127 +518,199 @@ impl eframe::App for ErpApp {
                                 }
                             });
                         });
-                        ui.add_space(12.0);
+                        ui.add_space(10.0);
                         Self::card_frame().show(ui, |ui| {
-                            egui::Grid::new("grid_produtos").striped(true).num_columns(5).show(ui, |ui| {
+                            let mut acao: Option<(u64, bool)> = None;
+                            egui::Grid::new("grid_sysped").striped(true).num_columns(5).show(ui, |ui| {
                                 ui.strong("ID");
-                                ui.strong("SKU");
-                                ui.strong("Descrição");
-                                ui.strong("Preço");
-                                ui.strong("Estoque");
-                                ui.end_row();
-                                for p in self.cadastros.produtos.values() {
-                                    ui.label(format!("#{}", p.id));
-                                    ui.label(&p.sku);
-                                    ui.label(&p.descricao);
-                                    ui.label(format!("R$ {:.2}", p.preco_unitario));
-                                    ui.label(format!("{}", p.estoque));
-                                    ui.end_row();
-                                }
-                            });
-                        });
-                    }
-                    Aba::Fornecedores => {
-                        ui.heading("Fornecedores");
-                        ui.add_space(6.0);
-                        Self::card_frame().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Razão Social:");
-                                ui.text_edit_singleline(&mut self.forn_razao);
-                                ui.label("Documento:");
-                                ui.text_edit_singleline(&mut self.forn_doc);
-                                if ui
-                                    .add(egui::Button::new("Adicionar").fill(ACCENT))
-                                    .clicked()
-                                {
-                                    match self.cadastros.criar_fornecedor(&self.forn_razao, &self.forn_doc) {
-                                        Ok(f) => {
-                                            self.mensagem_status = format!("Fornecedor #{} criado.", f.id);
-                                            self.forn_razao.clear();
-                                            self.forn_doc.clear();
-                                            self.salvar_dados();
-                                        }
-                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
-                                    }
-                                }
-                            });
-                        });
-                        ui.add_space(12.0);
-                        Self::card_frame().show(ui, |ui| {
-                            egui::Grid::new("grid_fornecedores").striped(true).num_columns(3).show(ui, |ui| {
-                                ui.strong("ID");
-                                ui.strong("Razão Social");
-                                ui.strong("Documento");
-                                ui.end_row();
-                                for f in self.cadastros.fornecedores.values() {
-                                    ui.label(format!("#{}", f.id));
-                                    ui.label(&f.razao_social);
-                                    ui.label(&f.documento);
-                                    ui.end_row();
-                                }
-                            });
-                        });
-                    }
-                    Aba::Pedidos => {
-                        ui.heading("Pedidos de Saída");
-                        ui.add_space(6.0);
-                        Self::card_frame().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Cliente ID:");
-                                ui.text_edit_singleline(&mut self.pedido_cliente_id);
-                                ui.label("Produto ID:");
-                                ui.text_edit_singleline(&mut self.pedido_produto_id);
-                                ui.label("Qtd:");
-                                ui.text_edit_singleline(&mut self.pedido_qtd);
-                                if ui
-                                    .add(egui::Button::new("Confirmar Pedido").fill(ACCENT))
-                                    .clicked()
-                                {
-                                    let cid = self.pedido_cliente_id.parse::<u64>().unwrap_or(0);
-                                    let pid = self.pedido_produto_id.parse::<u64>().unwrap_or(0);
-                                    let qtd = self.pedido_qtd.parse::<u32>().unwrap_or(0);
-                                    match self.operacoes.confirmar_pedido(&mut self.cadastros, cid, vec![(pid, qtd)]) {
-                                        Ok(ped) => {
-                                            self.mensagem_status = format!("Pedido #{} confirmado (R$ {:.2}).", ped.id, ped.total);
-                                            self.salvar_dados();
-                                        }
-                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
-                                    }
-                                }
-                            });
-                        });
-                        ui.add_space(12.0);
-                        Self::card_frame().show(ui, |ui| {
-                            egui::Grid::new("grid_pedidos").striped(true).num_columns(3).show(ui, |ui| {
-                                ui.strong("Pedido");
-                                ui.strong("Cliente");
+                                ui.strong("Cadastro");
+                                ui.strong("Status");
                                 ui.strong("Total");
+                                ui.strong("Ações");
                                 ui.end_row();
-                                for ped in &self.operacoes.pedidos {
-                                    ui.label(format!("#{}", ped.id));
-                                    ui.label(format!("Cliente #{}", ped.cliente_id));
-                                    ui.label(format!("R$ {:.2}", ped.total));
+                                for p in self.sysped.pedidos.values() {
+                                    ui.label(format!("#{}", p.id));
+                                    ui.label(format!("Cad #{}", p.cadastro_id));
+                                    ui.label(format!("{:?}", p.status));
+                                    ui.label(format!("R$ {:.2}", p.total()));
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Liberar").clicked() {
+                                            acao = Some((p.id, true));
+                                        }
+                                        if ui.button("Faturar").clicked() {
+                                            acao = Some((p.id, false));
+                                        }
+                                    });
                                     ui.end_row();
                                 }
                             });
+                            if let Some((id, liberar)) = acao {
+                                let op = self.sessao.as_ref().map(|s| s.login.as_str()).unwrap_or("admin");
+                                let res = if liberar {
+                                    self.sysped.liberar_pedido(id, op)
+                                } else {
+                                    let total = self.sysped.pedidos.get(&id).map(|p| p.total()).unwrap_or(0.0);
+                                    self.sysped.faturar_pedido(id, vec![ParcelaPedido { numero: 1, valor: total, dias_vencimento: 30 }], op)
+                                };
+                                match res {
+                                    Ok(()) => {
+                                        self.mensagem_status = format!("Pedido #{} atualizado.", id);
+                                        self.salvar_dados();
+                                    }
+                                    Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                }
+                            }
                         });
                     }
-                    Aba::Relatorio => {
-                        ui.heading("Relatório Operacional");
+                    Aba::SysFin => {
+                        ui.heading("SysFat + SysBcCx — Duplicatas e Lançamentos");
                         ui.add_space(6.0);
-                        let rel = self.operacoes.gerar_relatorio(&self.cadastros);
-                        ui.horizontal(|ui| {
-                            Self::card_frame().show(ui, |ui| {
-                                ui.label(RichText::new("Pedidos Confirmados").color(TEXT_MUTED));
-                                ui.label(RichText::new(format!("{}", rel.total_pedidos_confirmados)).size(24.0).strong().color(ACCENT));
+                        Self::card_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Ped ID:");
+                                ui.add(egui::TextEdit::singleline(&mut self.fin_ped_id).desired_width(50.0));
+                                ui.label("Cad ID:");
+                                ui.add(egui::TextEdit::singleline(&mut self.fin_cad_id).desired_width(50.0));
+                                ui.label("Valor:");
+                                ui.add(egui::TextEdit::singleline(&mut self.fin_valor).desired_width(80.0));
+                                if ui.add(egui::Button::new("Emitir Duplicata").fill(ACCENT)).clicked() {
+                                    let pid = self.fin_ped_id.parse::<u64>().unwrap_or(1);
+                                    let cid = self.fin_cad_id.parse::<u64>().unwrap_or(1);
+                                    let val = self.fin_valor.parse::<f64>().unwrap_or(0.0);
+                                    match self.sysfin.emitir_duplicata(1, pid, cid, 1, val) {
+                                        Ok(d) => {
+                                            self.mensagem_status = format!("Duplicata #{} emitida.", d.id);
+                                            self.salvar_dados();
+                                        }
+                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                    }
+                                }
                             });
-                            Self::card_frame().show(ui, |ui| {
-                                ui.label(RichText::new("Total Vendido").color(TEXT_MUTED));
-                                ui.label(RichText::new(format!("R$ {:.2}", rel.valor_total_vendido)).size(24.0).strong().color(ACCENT));
+                        });
+                        ui.add_space(10.0);
+                        Self::card_frame().show(ui, |ui| {
+                            let mut baixar_id: Option<u64> = None;
+                            egui::Grid::new("grid_sysfin").striped(true).num_columns(5).show(ui, |ui| {
+                                ui.strong("ID");
+                                ui.strong("Pedido");
+                                ui.strong("Valor");
+                                ui.strong("Status");
+                                ui.strong("Ação");
+                                ui.end_row();
+                                for d in self.sysfin.duplicatas.values() {
+                                    ui.label(format!("#{}", d.id));
+                                    ui.label(format!("Ped #{}", d.pedido_id));
+                                    ui.label(format!("R$ {:.2}", d.valor));
+                                    ui.label(format!("{:?}", d.status));
+                                    if ui.button("Baixar").clicked() {
+                                        baixar_id = Some(d.id);
+                                    }
+                                    ui.end_row();
+                                }
                             });
-                            Self::card_frame().show(ui, |ui| {
-                                ui.label(RichText::new("Estoque Total").color(TEXT_MUTED));
-                                ui.label(RichText::new(format!("{} un.", rel.estoque_total_itens)).size(24.0).strong().color(ACCENT));
+                            if let Some(id) = baixar_id {
+                                match self.sysfin.baixar_duplicata(id, 1) {
+                                    Ok(_) => {
+                                        self.mensagem_status = format!("Duplicata #{} baixada.", id);
+                                        self.salvar_dados();
+                                    }
+                                    Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                }
+                            }
+                        });
+                    }
+                    Aba::SysSrv => {
+                        ui.heading("SysSrv — Ordens de Serviço");
+                        ui.add_space(6.0);
+                        Self::card_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Cad ID:");
+                                ui.add(egui::TextEdit::singleline(&mut self.os_cad_id).desired_width(50.0));
+                                ui.label("Descrição:");
+                                ui.text_edit_singleline(&mut self.os_desc);
+                                if ui.add(egui::Button::new("Abrir OS").fill(ACCENT)).clicked() {
+                                    let cid = self.os_cad_id.parse::<u64>().unwrap_or(1);
+                                    let os = self.syssrv.abrir_os(1, cid, &self.os_desc);
+                                    let _ = self.syssrv.adicionar_insumo(
+                                        os.id,
+                                        InsumoOS {
+                                            descricao: "Atendimento inicial".into(),
+                                            tipo: TipoInsumo::Servico,
+                                            quantidade: 1.0,
+                                            custo_unitario: 100.0,
+                                        },
+                                    );
+                                    self.mensagem_status = format!("OS #{} aberta.", os.id);
+                                    self.os_desc.clear();
+                                    self.salvar_dados();
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                        Self::card_frame().show(ui, |ui| {
+                            let mut concluir_id: Option<u64> = None;
+                            egui::Grid::new("grid_syssrv").striped(true).num_columns(5).show(ui, |ui| {
+                                ui.strong("OS");
+                                ui.strong("Descrição");
+                                ui.strong("Status");
+                                ui.strong("Custo");
+                                ui.strong("Ação");
+                                ui.end_row();
+                                for os in self.syssrv.ordens.values() {
+                                    ui.label(format!("#{}", os.id));
+                                    ui.label(&os.descricao_problema);
+                                    ui.label(format!("{:?}", os.status));
+                                    ui.label(format!("R$ {:.2}", os.custo_total()));
+                                    if ui.button("Executar").clicked() {
+                                        concluir_id = Some(os.id);
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                            if let Some(id) = concluir_id {
+                                match self.syssrv.avancar_status(id, StatusOrdemServico::EmExecucao) {
+                                    Ok(()) => {
+                                        self.mensagem_status = format!("OS #{} em execução.", id);
+                                        self.salvar_dados();
+                                    }
+                                    Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                }
+                            }
+                        });
+                    }
+                    Aba::SysCtb => {
+                        ui.heading("SysCtb — Classificação e Saldos");
+                        ui.add_space(6.0);
+                        Self::card_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Código:");
+                                ui.add(egui::TextEdit::singleline(&mut self.ctb_codigo).desired_width(80.0));
+                                ui.label("Descrição:");
+                                ui.text_edit_singleline(&mut self.ctb_desc);
+                                if ui.add(egui::Button::new("Criar Conta").fill(ACCENT)).clicked() {
+                                    let c = self.sysctb.criar_conta(1, None, &self.ctb_codigo, &self.ctb_desc);
+                                    self.mensagem_status = format!("Conta #{} criada.", c.id);
+                                    self.ctb_codigo.clear();
+                                    self.ctb_desc.clear();
+                                    self.salvar_dados();
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                        Self::card_frame().show(ui, |ui| {
+                            egui::Grid::new("grid_sysctb").striped(true).num_columns(4).show(ui, |ui| {
+                                ui.strong("ID");
+                                ui.strong("Código");
+                                ui.strong("Descrição");
+                                ui.strong("Saldo");
+                                ui.end_row();
+                                for c in self.sysctb.contas.values() {
+                                    ui.label(format!("#{}", c.id));
+                                    ui.label(&c.codigo);
+                                    ui.label(&c.descricao);
+                                    ui.label(format!("R$ {:.2}", c.saldo));
+                                    ui.end_row();
+                                }
                             });
                         });
                     }
