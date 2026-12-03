@@ -8,18 +8,24 @@ pub const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS empresas (
     id BIGSERIAL PRIMARY KEY,
     razao_social TEXT NOT NULL,
+    nome_fantasia TEXT NOT NULL DEFAULT '',
     cnpj TEXT NOT NULL UNIQUE,
+    tipo_empresa SMALLINT NOT NULL DEFAULT 0,
     ativa BOOLEAN NOT NULL DEFAULT TRUE
 );
+ALTER TABLE empresas ADD COLUMN IF NOT EXISTS nome_fantasia TEXT NOT NULL DEFAULT '';
+ALTER TABLE empresas ADD COLUMN IF NOT EXISTS tipo_empresa SMALLINT NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS cadastros (
     id BIGSERIAL PRIMARY KEY,
     empresa_id BIGINT NOT NULL REFERENCES empresas(id),
+    tipo_cadastro SMALLINT NOT NULL DEFAULT 0,
     nome_razao TEXT NOT NULL,
     documento TEXT NOT NULL,
     ativo BOOLEAN NOT NULL DEFAULT TRUE,
     UNIQUE (empresa_id, documento)
 );
+ALTER TABLE cadastros ADD COLUMN IF NOT EXISTS tipo_cadastro SMALLINT NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS almoxarifados (
     id BIGSERIAL PRIMARY KEY,
@@ -75,15 +81,17 @@ pub fn conectar_e_migrar(url: &str) -> Result<Client, postgres::Error> {
     Ok(client)
 }
 
-/// Insere uma empresa no PostgreSQL e retorna o ID gerado.
+/// Insere uma empresa no PostgreSQL (campos alinhados a `EMPRESAS`: `RAZ_SOC`, `NOM_FAN`, `CNPJ_EMP`, `TIP_EMP`).
 pub fn inserir_empresa(
     client: &mut Client,
     razao_social: &str,
+    nome_fantasia: &str,
     cnpj: &str,
+    tipo_empresa: i16,
 ) -> Result<i64, postgres::Error> {
     let row = client.query_one(
-        "INSERT INTO empresas (razao_social, cnpj) VALUES ($1, $2) RETURNING id",
-        &[&razao_social, &cnpj],
+        "INSERT INTO empresas (razao_social, nome_fantasia, cnpj, tipo_empresa) VALUES ($1, $2, $3, $4) RETURNING id",
+        &[&razao_social, &nome_fantasia, &cnpj, &tipo_empresa],
     )?;
     Ok(row.get(0))
 }

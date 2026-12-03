@@ -94,6 +94,7 @@ pub struct ErpApp {
 
     // SysCad
     emp_razao: String,
+    emp_fantasia: String,
     emp_cnpj: String,
     cad_emp_id: String,
     cad_nome: String,
@@ -202,6 +203,7 @@ impl Default for ErpApp {
             login_senha: String::new(),
             mensagem_status: status_inicial,
             emp_razao: String::new(),
+            emp_fantasia: String::new(),
             emp_cnpj: String::new(),
             cad_emp_id: "1".to_string(),
             cad_nome: String::new(),
@@ -428,18 +430,21 @@ impl eframe::App for ErpApp {
                         ui.add_space(6.0);
                         Self::card_frame().show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label("Empresa:");
+                                ui.label("Razão Social:");
                                 ui.text_edit_singleline(&mut self.emp_razao);
+                                ui.label("Nome Fantasia:");
+                                ui.text_edit_singleline(&mut self.emp_fantasia);
                                 ui.label("CNPJ:");
                                 ui.text_edit_singleline(&mut self.emp_cnpj);
                                 if ui.add(egui::Button::new("Criar Empresa").fill(ACCENT)).clicked() {
                                     match self.syscad.criar_empresa(&self.emp_razao, &self.emp_cnpj) {
                                         Ok(e) => {
                                             if let Some(client) = self.db_client.as_mut() {
-                                                let _ = inserir_empresa(client, &e.razao_social, &e.cnpj);
+                                                let _ = inserir_empresa(client, &e.razao_social, &self.emp_fantasia, &e.cnpj, 0);
                                             }
                                             self.mensagem_status = format!("Empresa #{} criada.", e.id);
                                             self.emp_razao.clear();
+                                            self.emp_fantasia.clear();
                                             self.emp_cnpj.clear();
                                             self.salvar_dados();
                                         }
