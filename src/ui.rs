@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 
 use crate::auth::{AuthService, Role, Sessao};
-use crate::db::{conectar_e_migrar, DbConfig};
+use crate::db::{
+    conectar_e_migrar, inserir_almoxarifado, inserir_cadastro, inserir_empresa, DbConfig,
+};
 use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
 use crate::syscad::{PapelCadastro, SysCadService};
 use crate::syscrm::SysCrmService;
@@ -70,6 +72,7 @@ struct PersistenciaDados {
 pub struct ErpApp {
     auth: AuthService,
     sessao: Option<Sessao>,
+    db_client: Option<postgres::Client>,
     syscad: SysCadService,
     sysestq: SysEstqService,
     sysped: SysPedService,
@@ -155,17 +158,18 @@ impl Default for ErpApp {
             ),
         };
 
-        let status_inicial = match DbConfig::from_env() {
+        let (db_client, status_inicial) = match DbConfig::from_env() {
             Some(cfg) => match conectar_e_migrar(&cfg.url) {
-                Ok(_) => "PostgreSQL conectado e schema verificado.".to_string(),
-                Err(e) => format!("PostgreSQL indisponível ({}); usando JSON local.", e),
+                Ok(c) => (Some(c), "PostgreSQL conectado e schema verificado.".to_string()),
+                Err(e) => (None, format!("PostgreSQL indisponível ({}); usando JSON local.", e)),
             },
-            None => "Modo local (erp_data.json). Defina DATABASE_URL para PostgreSQL.".to_string(),
+            None => (None, "Modo local (erp_data.json). Defina DATABASE_URL para PostgreSQL.".to_string()),
         };
 
         Self {
             auth,
             sessao: None,
+            db_client,
             syscad,
             sysestq,
             sysped,
@@ -413,6 +417,9 @@ impl eframe::App for ErpApp {
                                 if ui.add(egui::Button::new("Criar Empresa").fill(ACCENT)).clicked() {
                                     match self.syscad.criar_empresa(&self.emp_razao, &self.emp_cnpj) {
                                         Ok(e) => {
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let _ = inserir_empresa(client, &e.razao_social, &e.cnpj);
+                                            }
                                             self.mensagem_status = format!("Empresa #{} criada.", e.id);
                                             self.emp_razao.clear();
                                             self.emp_cnpj.clear();
@@ -442,6 +449,9 @@ impl eframe::App for ErpApp {
                                     let eid = self.cad_emp_id.parse::<u64>().unwrap_or(1);
                                     match self.syscad.criar_cadastro(eid, &self.cad_nome, &self.cad_doc, vec![self.cad_papel]) {
                                         Ok(c) => {
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let _ = inserir_cadastro(client, eid as i64, &c.nome_razao, &c.documento);
+                                            }
                                             self.mensagem_status = format!("Cadastro #{} criado.", c.id);
                                             self.cad_nome.clear();
                                             self.cad_doc.clear();
@@ -481,6 +491,9 @@ impl eframe::App for ErpApp {
                                 ui.text_edit_singleline(&mut self.almox_nome);
                                 if ui.add(egui::Button::new("Criar").fill(ACCENT)).clicked() {
                                     let a = self.sysestq.criar_almoxarifado(1, &self.almox_nome);
+                                    if let Some(client) = self.db_client.as_mut() {
+                                        let _ = inserir_almoxarifado(client, 1, &a.nome);
+                                    }
                                     self.mensagem_status = format!("Almoxarifado #{} criado.", a.id);
                                     self.almox_nome.clear();
                                     self.salvar_dados();

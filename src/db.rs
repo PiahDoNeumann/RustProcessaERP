@@ -75,6 +75,46 @@ pub fn conectar_e_migrar(url: &str) -> Result<Client, postgres::Error> {
     Ok(client)
 }
 
+/// Insere uma empresa no PostgreSQL e retorna o ID gerado.
+pub fn inserir_empresa(
+    client: &mut Client,
+    razao_social: &str,
+    cnpj: &str,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO empresas (razao_social, cnpj) VALUES ($1, $2) RETURNING id",
+        &[&razao_social, &cnpj],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Insere um cadastro unificado no PostgreSQL e retorna o ID gerado.
+pub fn inserir_cadastro(
+    client: &mut Client,
+    empresa_id: i64,
+    nome_razao: &str,
+    documento: &str,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO cadastros (empresa_id, nome_razao, documento) VALUES ($1, $2, $3) RETURNING id",
+        &[&empresa_id, &nome_razao, &documento],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Insere um almoxarifado no PostgreSQL e retorna o ID gerado.
+pub fn inserir_almoxarifado(
+    client: &mut Client,
+    empresa_id: i64,
+    nome: &str,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO almoxarifados (empresa_id, nome) VALUES ($1, $2) RETURNING id",
+        &[&empresa_id, &nome],
+    )?;
+    Ok(row.get(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
