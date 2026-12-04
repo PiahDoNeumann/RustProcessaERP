@@ -1,6 +1,8 @@
 //! Camada de persistência PostgreSQL para o RustProcessaERP.
 
+use crate::syscad::{CadastroUnificado, Empresa, PapelCadastro};
 use postgres::{Client, NoTls};
+use std::collections::HashSet;
 use std::env;
 
 /// Schema inicial em PostgreSQL equivalente às entidades centrais migradas do DelphiProcessaERP.
@@ -216,24 +218,58 @@ pub fn inserir_ordem_servico(
     Ok(row.get(0))
 }
 
-/// Lista empresas cadastradas no PostgreSQL.
-pub fn listar_empresas(client: &mut Client) -> Result<Vec<(i64, String, String, bool)>, postgres::Error> {
-    let rows = client.query("SELECT id, razao_social, cnpj, ativa FROM empresas ORDER BY id", &[])?;
-    Ok(rows
-        .into_iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
-        .collect())
-}
-
-/// Lista cadastros unificados no PostgreSQL.
-pub fn listar_cadastros(client: &mut Client) -> Result<Vec<(i64, i64, String, String, bool)>, postgres::Error> {
+/// Lista empresas cadastradas no PostgreSQL com todos os campos.
+pub fn listar_empresas(client: &mut Client) -> Result<Vec<Empresa>, postgres::Error> {
     let rows = client.query(
-        "SELECT id, empresa_id, nome_razao, documento, ativo FROM cadastros ORDER BY id",
+        "SELECT id, razao_social, nome_fantasia, cnpj, inscricao_estadual, uf, endereco, numero, complemento, cep, telefone_comercial, ativa FROM empresas ORDER BY id",
         &[],
     )?;
     Ok(rows
         .into_iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .map(|r| Empresa {
+            id: r.get::<_, i64>(0) as u64,
+            razao_social: r.get(1),
+            nome_fantasia: r.get(2),
+            cnpj: r.get(3),
+            inscricao_estadual: r.get(4),
+            uf: r.get(5),
+            endereco: r.get(6),
+            numero: r.get(7),
+            complemento: r.get(8),
+            cep: r.get(9),
+            telefone_comercial: r.get(10),
+            ativa: r.get(11),
+        })
+        .collect())
+}
+
+/// Lista cadastros unificados no PostgreSQL com todos os campos.
+pub fn listar_cadastros(client: &mut Client) -> Result<Vec<CadastroUnificado>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, empresa_id, nome_razao, documento, documento_secundario, uf, endereco, numero, complemento, cep, area_atuacao, ativo FROM cadastros ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let mut papeis = HashSet::new();
+            papeis.insert(PapelCadastro::Cliente);
+            CadastroUnificado {
+                id: r.get::<_, i64>(0) as u64,
+                empresa_id: r.get::<_, i64>(1) as u64,
+                nome_razao: r.get(2),
+                documento: r.get(3),
+                documento_secundario: r.get(4),
+                uf: r.get(5),
+                endereco: r.get(6),
+                numero: r.get(7),
+                complemento: r.get(8),
+                cep: r.get(9),
+                area_atuacao: r.get(10),
+                papeis,
+                ativo: r.get(11),
+            }
+        })
         .collect())
 }
 

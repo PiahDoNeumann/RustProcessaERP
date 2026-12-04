@@ -224,6 +224,16 @@ impl SysCadService {
         cad.papeis.insert(papel);
         Ok(())
     }
+
+    /// Garante que os próximos IDs em memória fiquem acima dos maiores IDs carregados do PostgreSQL.
+    pub fn sincronizar_ids(&mut self) {
+        if let Some(&max_e) = self.empresas.keys().max() {
+            self.next_empresa_id = self.next_empresa_id.max(max_e + 1);
+        }
+        if let Some(&max_c) = self.cadastros.keys().max() {
+            self.next_cadastro_id = self.next_cadastro_id.max(max_c + 1);
+        }
+    }
 }
 
 #[cfg(test)]

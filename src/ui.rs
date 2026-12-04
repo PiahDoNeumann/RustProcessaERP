@@ -193,15 +193,19 @@ impl Default for ErpApp {
 
         if let Some(client) = db_client.as_mut() {
             if let Ok(emps) = listar_empresas(client) {
-                for (_id, razao, cnpj, _ativa) in emps {
-                    let _ = syscad.criar_empresa(&razao, &cnpj);
+                for emp in emps {
+                    syscad.empresas.insert(emp.id, emp);
                 }
             }
             if let Ok(cads) = listar_cadastros(client) {
-                for (_id, emp_id, nome, doc, _ativo) in cads {
-                    let _ = syscad.criar_cadastro(emp_id as u64, &nome, &doc, vec![PapelCadastro::Cliente]);
+                for mut cad in cads {
+                    if let Some(local) = syscad.cadastros.get(&cad.id) {
+                        cad.papeis = local.papeis.clone();
+                    }
+                    syscad.cadastros.insert(cad.id, cad);
                 }
             }
+            syscad.sincronizar_ids();
         }
 
         Self {
