@@ -1,6 +1,7 @@
 //! Camada de persistência PostgreSQL para o RustProcessaERP.
 
 use crate::syscad::{CadastroUnificado, Empresa, PapelCadastro};
+use crate::sysestq::{Almoxarifado, ProdutoEstq};
 use postgres::{Client, NoTls};
 use std::collections::HashSet;
 use std::env;
@@ -63,6 +64,17 @@ CREATE TABLE IF NOT EXISTS almoxarifados (
     id BIGSERIAL PRIMARY KEY,
     empresa_id BIGINT NOT NULL REFERENCES empresas(id),
     nome TEXT NOT NULL,
+    ativo BOOLEAN NOT NULL DEFAULT TRUE
+);
+
+CREATE TABLE IF NOT EXISTS produtos (
+    id BIGSERIAL PRIMARY KEY,
+    referencia TEXT NOT NULL DEFAULT '',
+    descricao TEXT NOT NULL,
+    descricao_reduzida TEXT NOT NULL DEFAULT '',
+    unidade TEXT NOT NULL DEFAULT 'UN',
+    permite_negativo BOOLEAN NOT NULL DEFAULT FALSE,
+    fator_conversao DOUBLE PRECISION NOT NULL DEFAULT 1.0,
     ativo BOOLEAN NOT NULL DEFAULT TRUE
 );
 
@@ -356,6 +368,92 @@ pub fn atualizar_status_duplicata(
     Ok(())
 }
 
+/// Insere um produto no PostgreSQL (campos alinhados a `PRODUTOS` do `SysEstq.sql`).
+pub fn inserir_produto(
+    client: &mut Client,
+    referencia: &str,
+    descricao: &str,
+    descricao_reduzida: &str,
+    unidade: &str,
+    permite_negativo: bool,
+    fator_conversao: f64,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO produtos (referencia, descricao, descricao_reduzida, unidade, permite_negativo, fator_conversao) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+        &[&referencia, &descricao, &descricao_reduzida, &unidade, &permite_negativo, &fator_conversao],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Atualiza os dados de um produto no PostgreSQL.
+pub fn atualizar_produto(
+    client: &mut Client,
+    produto_id: i64,
+    referencia: &str,
+    descricao: &str,
+    descricao_reduzida: &str,
+    unidade: &str,
+    permite_negativo: bool,
+    fator_conversao: f64,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "UPDATE produtos SET referencia = $1, descricao = $2, descricao_reduzida = $3, unidade = $4, permite_negativo = $5, fator_conversao = $6 WHERE id = $7",
+        &[&referencia, &descricao, &descricao_reduzida, &unidade, &permite_negativo, &fator_conversao, &produto_id],
+    )?;
+    Ok(())
+}
+
+/// Atualiza o estado ativo/inativo de um produto no PostgreSQL.
+pub fn atualizar_ativo_produto(
+    client: &mut Client,
+    produto_id: i64,
+    ativo: bool,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "UPDATE produtos SET ativo = $1 WHERE id = $2",
+        &[&ativo, &produto_id],
+    )?;
+    Ok(())
+}
+
+/// Lista produtos cadastrados no PostgreSQL com todos os campos.
+pub fn listar_produtos(client: &mut Client) -> Result<Vec<ProdutoEstq>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, referencia, descricao, descricao_reduzida, unidade, permite_negativo, fator_conversao, ativo FROM produtos ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| ProdutoEstq {
+            id: r.get::<_, i64>(0) as u64,
+            referencia: r.get(1),
+            descricao: r.get(2),
+            descricao_reduzida: r.get(3),
+            unidade: r.get(4),
+            permite_negativo: r.get(5),
+            fator_conversao: r.get(6),
+            ativo: r.get(7),
+        })
+        .collect())
+}
+
+/// Lista almoxarifados cadastrados no PostgreSQL.
+pub fn listar_almoxarifados(client: &mut Client) -> Result<Vec<Almoxarifado>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, empresa_id, nome, ativo FROM almoxarifados ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| Almoxarifado {
+            id: r.get::<_, i64>(0) as u64,
+            empresa_id: r.get::<_, i64>(1) as u64,
+            nome: r.get(2),
+            ativo: r.get(3),
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,6 +462,7 @@ mod tests {
     fn schema_sql_contem_tabelas_principais() {
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS empresas"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS cadastros"));
+        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS produtos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS pedidos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS duplicatas"));
     }

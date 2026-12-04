@@ -24,6 +24,23 @@ pub struct TipoMovimentacaoEstoque {
     pub op_pedido_aberto: TipoOperacaoEstoque,
 }
 
+/// Produto (`PRODUTOS` do `SysEstq.sql`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProdutoEstq {
+    pub id: u64,
+    pub referencia: String,
+    pub descricao: String,
+    #[serde(default)]
+    pub descricao_reduzida: String,
+    #[serde(default)]
+    pub unidade: String,
+    #[serde(default)]
+    pub permite_negativo: bool,
+    #[serde(default)]
+    pub fator_conversao: f64,
+    pub ativo: bool,
+}
+
 /// Almoxarifado (`ALMOXARIFADOS`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Almoxarifado {
@@ -63,7 +80,11 @@ pub enum SysEstqError {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct SysEstqService {
     next_almox_id: u64,
+    #[serde(default)]
+    next_produto_id: u64,
     pub almoxarifados: HashMap<u64, Almoxarifado>,
+    #[serde(default)]
+    pub produtos: HashMap<u64, ProdutoEstq>,
     /// Chave: (produto_id, almoxarifado_id)
     pub saldos_almox: HashMap<(u64, u64), SaldoAlmoxarifado>,
     /// Chave: produto_id
@@ -74,7 +95,53 @@ impl SysEstqService {
     pub fn new() -> Self {
         Self {
             next_almox_id: 1,
+            next_produto_id: 1,
             ..Default::default()
+        }
+    }
+
+    pub fn criar_produto(
+        &mut self,
+        referencia: &str,
+        descricao: &str,
+        descricao_reduzida: &str,
+        unidade: &str,
+        permite_negativo: bool,
+        fator_conversao: f64,
+    ) -> ProdutoEstq {
+        if self.next_produto_id == 0 {
+            self.next_produto_id = 1;
+        }
+        let id = self.next_produto_id;
+        self.next_produto_id += 1;
+        let prod = ProdutoEstq {
+            id,
+            referencia: referencia.to_string(),
+            descricao: descricao.to_string(),
+            descricao_reduzida: descricao_reduzida.to_string(),
+            unidade: if unidade.is_empty() {
+                "UN".to_string()
+            } else {
+                unidade.to_string()
+            },
+            permite_negativo,
+            fator_conversao: if fator_conversao <= 0.0 {
+                1.0
+            } else {
+                fator_conversao
+            },
+            ativo: true,
+        };
+        self.produtos.insert(id, prod.clone());
+        prod
+    }
+
+    pub fn sincronizar_ids(&mut self) {
+        if let Some(&max_a) = self.almoxarifados.keys().max() {
+            self.next_almox_id = self.next_almox_id.max(max_a + 1);
+        }
+        if let Some(&max_p) = self.produtos.keys().max() {
+            self.next_produto_id = self.next_produto_id.max(max_p + 1);
         }
     }
 
@@ -178,5 +245,19 @@ mod tests {
         let saldo = estq.saldos_almox.get(&(10, almox.id)).unwrap();
         assert_eq!(saldo.fisico, 10.0);
         assert_eq!(saldo.reserva, 5.0);
+    }
+
+    #[test]
+    fn cria_produto_com_campos_delphi() {
+        let mut estq = SysEstqService::new();
+        let prod = estq.criar_produto("01-001", "Parafuso Sextavado", "Paraf. Sext.", "UN", false, 1.0);
+        assert_eq!(prod.id, 1);
+        assert_eq!(prod.unidade, "UN");
+        assert!(prod.ativo);
+        estq.sincronizar_ids();
+        let prod2 = estq.criar_produto("01-002", "Porca M8", "Porca M8", "", true, 0.0);
+        assert_eq!(prod2.id, 2);
+        assert_eq!(prod2.unidade, "UN");
+        assert_eq!(prod2.fator_conversao, 1.0);
     }
 }

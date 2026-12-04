@@ -7,10 +7,11 @@ use std::fs;
 
 use crate::auth::{AuthService, Role, Sessao};
 use crate::db::{
-    atualizar_ativo_cadastro, atualizar_cadastro, atualizar_empresa, atualizar_status_duplicata,
-    atualizar_status_pedido, conectar_e_migrar, inserir_almoxarifado, inserir_cadastro,
-    inserir_duplicata, inserir_empresa, inserir_ordem_servico, inserir_pedido, listar_cadastros,
-    listar_empresas, DbConfig,
+    atualizar_ativo_cadastro, atualizar_ativo_produto, atualizar_cadastro, atualizar_empresa,
+    atualizar_produto, atualizar_status_duplicata, atualizar_status_pedido, conectar_e_migrar,
+    inserir_almoxarifado, inserir_cadastro, inserir_duplicata, inserir_empresa,
+    inserir_ordem_servico, inserir_pedido, inserir_produto, listar_almoxarifados,
+    listar_cadastros, listar_empresas, listar_produtos, DbConfig,
 };
 use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
 use crate::syscad::{formatar_documento, limpar_documento, PapelCadastro, SysCadService};
@@ -123,6 +124,16 @@ pub struct ErpApp {
     cad_filtro: String,
 
     // SysEstq
+    sysestq_subaba: usize, // 0 = Produtos, 1 = Almoxarifados & Saldos
+    prod_drawer_aberto: bool,
+    prod_edit_id: Option<u64>,
+    prod_filtro: String,
+    prod_ref: String,
+    prod_desc: String,
+    prod_desc_red: String,
+    prod_un: String,
+    prod_neg: bool,
+    prod_fat: String,
     almox_nome: String,
     mov_prod_id: String,
     mov_almox_id: String,
@@ -168,7 +179,7 @@ impl Default for ErpApp {
             .ok()
             .and_then(|s| serde_json::from_str::<PersistenciaDados>(&s).ok());
 
-        let (mut syscad, sysestq, sysped, sysfin, syssrv, sysctb, systrans, syscrm, pdv) = match dados {
+        let (mut syscad, mut sysestq, sysped, sysfin, syssrv, sysctb, systrans, syscrm, pdv) = match dados {
             Some(d) => (d.syscad, d.sysestq, d.sysped, d.sysfin, d.syssrv, d.sysctb, d.systrans, d.syscrm, d.pdv),
             None => (
                 SysCadService::new(),
@@ -205,7 +216,18 @@ impl Default for ErpApp {
                     syscad.cadastros.insert(cad.id, cad);
                 }
             }
+            if let Ok(prods) = listar_produtos(client) {
+                for prod in prods {
+                    sysestq.produtos.insert(prod.id, prod);
+                }
+            }
+            if let Ok(almoxs) = listar_almoxarifados(client) {
+                for almox in almoxs {
+                    sysestq.almoxarifados.insert(almox.id, almox);
+                }
+            }
             syscad.sincronizar_ids();
+            sysestq.sincronizar_ids();
         }
 
         Self {
@@ -254,6 +276,16 @@ impl Default for ErpApp {
             cad_eh_pf: false,
             cad_papeis: [true, false, false, false],
             cad_filtro: String::new(),
+            sysestq_subaba: 0,
+            prod_drawer_aberto: false,
+            prod_edit_id: None,
+            prod_filtro: String::new(),
+            prod_ref: String::new(),
+            prod_desc: String::new(),
+            prod_desc_red: String::new(),
+            prod_un: "UN".to_string(),
+            prod_neg: false,
+            prod_fat: "1.0".to_string(),
             almox_nome: String::new(),
             mov_prod_id: "1".to_string(),
             mov_almox_id: "1".to_string(),
@@ -635,75 +667,173 @@ impl eframe::App for ErpApp {
                         }
                     }
                     Aba::SysEstq => {
-                        ui.heading("SysEstq — Almoxarifados e 5 Saldos");
-                        ui.add_space(6.0);
-                        Self::card_frame().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Novo Almoxarifado:");
-                                ui.text_edit_singleline(&mut self.almox_nome);
-                                if ui.add(egui::Button::new("Criar").fill(ACCENT)).clicked() {
-                                    let a = self.sysestq.criar_almoxarifado(1, &self.almox_nome);
-                                    if let Some(client) = self.db_client.as_mut() {
-                                        let _ = inserir_almoxarifado(client, 1, &a.nome);
+                        ui.horizontal(|ui| {
+                            ui.heading("SysEstq — Produtos e Estoques");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if self.sysestq_subaba == 0
+                                    && ui.add(egui::Button::new("+ Novo Produto").fill(ACCENT)).clicked()
+                                {
+                                    self.prod_edit_id = None;
+                                    self.prod_ref.clear();
+                                    self.prod_desc.clear();
+                                    self.prod_desc_red.clear();
+                                    self.prod_un = "UN".to_string();
+                                    self.prod_neg = false;
+                                    self.prod_fat = "1.0".to_string();
+                                    self.prod_drawer_aberto = true;
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.sysestq_subaba, 0, "Produtos");
+                            ui.selectable_value(&mut self.sysestq_subaba, 1, "Almoxarifados & Saldos");
+                        });
+                        ui.add_space(8.0);
+
+                        if self.sysestq_subaba == 0 {
+                            Self::card_frame().show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Buscar:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.prod_filtro)
+                                            .hint_text("Referência ou descrição...")
+                                            .desired_width(260.0),
+                                    );
+                                });
+                                ui.separator();
+                                let filtro = self.prod_filtro.to_lowercase();
+                                let mut prods_ord: Vec<_> = self.sysestq.produtos.values().cloned().collect();
+                                prods_ord.sort_by_key(|p| p.id);
+                                let mut editar_prod: Option<u64> = None;
+                                let mut toggle_prod: Option<(u64, bool)> = None;
+                                egui::Grid::new("grid_produtos").striped(true).num_columns(6).show(ui, |ui| {
+                                    ui.strong("ID");
+                                    ui.strong("Referência");
+                                    ui.strong("Descrição");
+                                    ui.strong("Un");
+                                    ui.strong("Status");
+                                    ui.strong("Ações");
+                                    ui.end_row();
+                                    for p in prods_ord {
+                                        if !filtro.is_empty()
+                                            && !p.referencia.to_lowercase().contains(&filtro)
+                                            && !p.descricao.to_lowercase().contains(&filtro)
+                                        {
+                                            continue;
+                                        }
+                                        ui.label(format!("#{}", p.id));
+                                        ui.label(&p.referencia);
+                                        ui.label(&p.descricao);
+                                        ui.label(&p.unidade);
+                                        ui.label(if p.ativo { "Ativo" } else { "Inativo" });
+                                        ui.horizontal(|ui| {
+                                            if ui.button("Editar").clicked() {
+                                                editar_prod = Some(p.id);
+                                            }
+                                            let lbl = if p.ativo { "Inativar" } else { "Reativar" };
+                                            if ui.button(lbl).clicked() {
+                                                toggle_prod = Some((p.id, !p.ativo));
+                                            }
+                                        });
+                                        ui.end_row();
                                     }
-                                    self.mensagem_status = format!("Almoxarifado #{} criado.", a.id);
-                                    self.almox_nome.clear();
+                                });
+                                if let Some(id) = editar_prod {
+                                    if let Some(p) = self.sysestq.produtos.get(&id) {
+                                        self.prod_edit_id = Some(id);
+                                        self.prod_ref = p.referencia.clone();
+                                        self.prod_desc = p.descricao.clone();
+                                        self.prod_desc_red = p.descricao_reduzida.clone();
+                                        self.prod_un = p.unidade.clone();
+                                        self.prod_neg = p.permite_negativo;
+                                        self.prod_fat = format!("{}", p.fator_conversao);
+                                        self.prod_drawer_aberto = true;
+                                    }
+                                }
+                                if let Some((id, novo_ativo)) = toggle_prod {
+                                    if let Some(p) = self.sysestq.produtos.get_mut(&id) {
+                                        p.ativo = novo_ativo;
+                                    }
+                                    if let Some(client) = self.db_client.as_mut() {
+                                        let _ = atualizar_ativo_produto(client, id as i64, novo_ativo);
+                                    }
+                                    self.mensagem_status = format!(
+                                        "Produto #{} {}.",
+                                        id,
+                                        if novo_ativo { "reativado" } else { "inativado" }
+                                    );
                                     self.salvar_dados();
                                 }
                             });
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                ui.label("Prod ID:");
-                                ui.add(egui::TextEdit::singleline(&mut self.mov_prod_id).desired_width(50.0));
-                                ui.label("Almox ID:");
-                                ui.add(egui::TextEdit::singleline(&mut self.mov_almox_id).desired_width(50.0));
-                                ui.label("Qtd:");
-                                ui.add(egui::TextEdit::singleline(&mut self.mov_qtd).desired_width(60.0));
-                                if ui.add(egui::Button::new("Entrada Física").fill(ACCENT)).clicked() {
-                                    let pid = self.mov_prod_id.parse::<u64>().unwrap_or(1);
-                                    let aid = self.mov_almox_id.parse::<u64>().unwrap_or(1);
-                                    let qtd = self.mov_qtd.parse::<f64>().unwrap_or(0.0);
-                                    let tipo = TipoMovimentacaoEstoque {
-                                        codigo: "ENT".into(),
-                                        descricao: "Entrada".into(),
-                                        op_fisico: TipoOperacaoEstoque::Soma,
-                                        op_reserva: TipoOperacaoEstoque::Nenhuma,
-                                        op_garantia: TipoOperacaoEstoque::Nenhuma,
-                                        op_quarentena: TipoOperacaoEstoque::Nenhuma,
-                                        op_pedido_aberto: TipoOperacaoEstoque::Nenhuma,
-                                    };
-                                    match self.sysestq.movimentar(pid, aid, qtd, &tipo) {
-                                        Ok(()) => {
-                                            self.mensagem_status = "Movimentação registrada.".to_string();
-                                            self.salvar_dados();
+                        } else {
+                            Self::card_frame().show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Novo Almoxarifado:");
+                                    ui.text_edit_singleline(&mut self.almox_nome);
+                                    if ui.add(egui::Button::new("Criar").fill(ACCENT)).clicked() {
+                                        let a = self.sysestq.criar_almoxarifado(1, &self.almox_nome);
+                                        if let Some(client) = self.db_client.as_mut() {
+                                            let _ = inserir_almoxarifado(client, 1, &a.nome);
                                         }
-                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                        self.mensagem_status = format!("Almoxarifado #{} criado.", a.id);
+                                        self.almox_nome.clear();
+                                        self.salvar_dados();
                                     }
-                                }
+                                });
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label("Prod ID:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.mov_prod_id).desired_width(50.0));
+                                    ui.label("Almox ID:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.mov_almox_id).desired_width(50.0));
+                                    ui.label("Qtd:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.mov_qtd).desired_width(60.0));
+                                    if ui.add(egui::Button::new("Entrada Física").fill(ACCENT)).clicked() {
+                                        let pid = self.mov_prod_id.parse::<u64>().unwrap_or(1);
+                                        let aid = self.mov_almox_id.parse::<u64>().unwrap_or(1);
+                                        let qtd = self.mov_qtd.parse::<f64>().unwrap_or(0.0);
+                                        let tipo = TipoMovimentacaoEstoque {
+                                            codigo: "ENT".into(),
+                                            descricao: "Entrada".into(),
+                                            op_fisico: TipoOperacaoEstoque::Soma,
+                                            op_reserva: TipoOperacaoEstoque::Nenhuma,
+                                            op_garantia: TipoOperacaoEstoque::Nenhuma,
+                                            op_quarentena: TipoOperacaoEstoque::Nenhuma,
+                                            op_pedido_aberto: TipoOperacaoEstoque::Nenhuma,
+                                        };
+                                        match self.sysestq.movimentar(pid, aid, qtd, &tipo) {
+                                            Ok(()) => {
+                                                self.mensagem_status = "Movimentação registrada.".to_string();
+                                                self.salvar_dados();
+                                            }
+                                            Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                        }
+                                    }
+                                });
                             });
-                        });
-                        ui.add_space(10.0);
-                        Self::card_frame().show(ui, |ui| {
-                            egui::Grid::new("grid_sysestq").striped(true).num_columns(6).show(ui, |ui| {
-                                ui.strong("Prod/Almox");
-                                ui.strong("Físico");
-                                ui.strong("Reserva");
-                                ui.strong("Garantia");
-                                ui.strong("Quarentena");
-                                ui.strong("Ped. Aberto");
-                                ui.end_row();
-                                for ((pid, aid), s) in &self.sysestq.saldos_almox {
-                                    let ped_ab = self.sysestq.saldos_gerais.get(pid).map(|g| g.pedido_aberto).unwrap_or(0.0);
-                                    ui.label(format!("P{} / A{}", pid, aid));
-                                    ui.label(format!("{:.2}", s.fisico));
-                                    ui.label(format!("{:.2}", s.reserva));
-                                    ui.label(format!("{:.2}", s.garantia));
-                                    ui.label(format!("{:.2}", s.quarentena));
-                                    ui.label(format!("{:.2}", ped_ab));
+                            ui.add_space(10.0);
+                            Self::card_frame().show(ui, |ui| {
+                                egui::Grid::new("grid_sysestq").striped(true).num_columns(6).show(ui, |ui| {
+                                    ui.strong("Prod/Almox");
+                                    ui.strong("Físico");
+                                    ui.strong("Reserva");
+                                    ui.strong("Garantia");
+                                    ui.strong("Quarentena");
+                                    ui.strong("Ped. Aberto");
                                     ui.end_row();
-                                }
+                                    for ((pid, aid), s) in &self.sysestq.saldos_almox {
+                                        let ped_ab = self.sysestq.saldos_gerais.get(pid).map(|g| g.pedido_aberto).unwrap_or(0.0);
+                                        ui.label(format!("P{} / A{}", pid, aid));
+                                        ui.label(format!("{:.2}", s.fisico));
+                                        ui.label(format!("{:.2}", s.reserva));
+                                        ui.label(format!("{:.2}", s.garantia));
+                                        ui.label(format!("{:.2}", s.quarentena));
+                                        ui.label(format!("{:.2}", ped_ab));
+                                        ui.end_row();
+                                    }
+                                });
                             });
-                        });
+                        }
                     }
                     Aba::SysPed => {
                         ui.heading("SysPed — Pedidos Comerciais");
@@ -1121,11 +1251,17 @@ impl eframe::App for ErpApp {
             });
 
         // Backdrop modal para fechar SlideOver ao clicar fora ou pressionar Esc
-        if self.aba_ativa == Aba::SysCad && (self.emp_drawer_aberto || self.cad_drawer_aberto) {
+        let drawer_aberto = (self.aba_ativa == Aba::SysCad
+            && (self.emp_drawer_aberto || self.cad_drawer_aberto))
+            || (self.aba_ativa == Aba::SysEstq && self.prod_drawer_aberto);
+        if drawer_aberto {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.emp_drawer_aberto = false;
                 self.cad_drawer_aberto = false;
+                self.prod_drawer_aberto = false;
                 self.emp_edit_id = None;
+                self.cad_edit_id = None;
+                self.prod_edit_id = None;
             }
             let screen_rect = ctx.screen_rect();
             egui::Area::new(egui::Id::new("slideover_backdrop"))
@@ -1138,7 +1274,10 @@ impl eframe::App for ErpApp {
                     if resp.clicked() {
                         self.emp_drawer_aberto = false;
                         self.cad_drawer_aberto = false;
+                        self.prod_drawer_aberto = false;
                         self.emp_edit_id = None;
+                        self.cad_edit_id = None;
+                        self.prod_edit_id = None;
                     }
                 });
         }
@@ -1420,6 +1559,139 @@ impl eframe::App for ErpApp {
                                 if ui.button("Fechar").clicked() {
                                     self.cad_drawer_aberto = false;
                                     self.cad_edit_id = None;
+                                }
+                            });
+                        });
+                });
+        }
+
+        // SlideOver direito para Produto (Order::Foreground acima do backdrop)
+        if self.aba_ativa == Aba::SysEstq && self.prod_drawer_aberto {
+            let screen = ctx.screen_rect();
+            let width = 360.0;
+            egui::Area::new(egui::Id::new("slideover_produto"))
+                .fixed_pos(egui::pos2(screen.max.x - width, screen.min.y))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(BG_PANEL)
+                        .inner_margin(egui::Margin::same(20.0))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 69)))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(width - 40.0, screen.height() - 40.0));
+                            ui.set_max_width(width - 40.0);
+                            ui.heading(if self.prod_edit_id.is_some() {
+                                "Editar Produto"
+                            } else {
+                                "Novo Produto"
+                            });
+                            ui.separator();
+                            egui::ScrollArea::vertical().max_height(screen.height() - 120.0).show(ui, |ui| {
+                                ui.add_space(6.0);
+                                ui.label("Referência (REF_PROD):");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.prod_ref)
+                                        .hint_text("Ex: 01-001")
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.label("Descrição (DSC_PROD):");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.prod_desc)
+                                        .hint_text("Descrição do produto")
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.label("Descrição Reduzida (DSC_PROD_RED):");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.prod_desc_red)
+                                        .hint_text("Descrição curta")
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label("Unidade:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.prod_un)
+                                            .hint_text("UN")
+                                            .desired_width(60.0),
+                                    );
+                                    ui.label("Fator Conv.:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.prod_fat)
+                                            .hint_text("1.0")
+                                            .desired_width(70.0),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.checkbox(&mut self.prod_neg, "Permite estoque negativo (FLAG_NEG)");
+                            });
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                let lbl = if self.prod_edit_id.is_some() {
+                                    "Salvar Alteração"
+                                } else {
+                                    "Salvar"
+                                };
+                                if ui.add(egui::Button::new(lbl).fill(ACCENT)).clicked() {
+                                    let fator = self.prod_fat.trim().parse::<f64>().unwrap_or(1.0);
+                                    let un = if self.prod_un.trim().is_empty() {
+                                        "UN".to_string()
+                                    } else {
+                                        self.prod_un.trim().to_uppercase()
+                                    };
+                                    if self.prod_desc.trim().is_empty() {
+                                        self.mensagem_status = "Preencha a Descrição do produto.".to_string();
+                                    } else if let Some(pid) = self.prod_edit_id {
+                                        if let Some(p) = self.sysestq.produtos.get_mut(&pid) {
+                                            p.referencia = self.prod_ref.trim().to_string();
+                                            p.descricao = self.prod_desc.trim().to_string();
+                                            p.descricao_reduzida = self.prod_desc_red.trim().to_string();
+                                            p.unidade = un.clone();
+                                            p.permite_negativo = self.prod_neg;
+                                            p.fator_conversao = fator;
+                                        }
+                                        if let Some(client) = self.db_client.as_mut() {
+                                            let _ = atualizar_produto(
+                                                client,
+                                                pid as i64,
+                                                self.prod_ref.trim(),
+                                                self.prod_desc.trim(),
+                                                self.prod_desc_red.trim(),
+                                                &un,
+                                                self.prod_neg,
+                                                fator,
+                                            );
+                                        }
+                                        self.mensagem_status = format!("Produto #{} atualizado.", pid);
+                                        self.prod_edit_id = None;
+                                        self.prod_drawer_aberto = false;
+                                        self.salvar_dados();
+                                    } else {
+                                        let prod = self.sysestq.criar_produto(
+                                            self.prod_ref.trim(),
+                                            self.prod_desc.trim(),
+                                            self.prod_desc_red.trim(),
+                                            &un,
+                                            self.prod_neg,
+                                            fator,
+                                        );
+                                        if let Some(client) = self.db_client.as_mut() {
+                                            let _ = inserir_produto(
+                                                client,
+                                                &prod.referencia,
+                                                &prod.descricao,
+                                                &prod.descricao_reduzida,
+                                                &prod.unidade,
+                                                prod.permite_negativo,
+                                                prod.fator_conversao,
+                                            );
+                                        }
+                                        self.mensagem_status = format!("Produto #{} criado.", prod.id);
+                                        self.prod_drawer_aberto = false;
+                                        self.salvar_dados();
+                                    }
+                                }
+                                if ui.button("Fechar").clicked() {
+                                    self.prod_drawer_aberto = false;
+                                    self.prod_edit_id = None;
                                 }
                             });
                         });
