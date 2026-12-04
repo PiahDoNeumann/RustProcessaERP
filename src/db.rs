@@ -38,10 +38,24 @@ CREATE TABLE IF NOT EXISTS cadastros (
     tipo_cadastro SMALLINT NOT NULL DEFAULT 0,
     nome_razao TEXT NOT NULL,
     documento TEXT NOT NULL,
+    documento_secundario TEXT NOT NULL DEFAULT '',
+    uf TEXT NOT NULL DEFAULT '',
+    endereco TEXT NOT NULL DEFAULT '',
+    numero TEXT NOT NULL DEFAULT '',
+    complemento TEXT NOT NULL DEFAULT '',
+    cep TEXT NOT NULL DEFAULT '',
+    area_atuacao TEXT NOT NULL DEFAULT '',
     ativo BOOLEAN NOT NULL DEFAULT TRUE,
     UNIQUE (empresa_id, documento)
 );
 ALTER TABLE cadastros ADD COLUMN IF NOT EXISTS tipo_cadastro SMALLINT NOT NULL DEFAULT 0;
+ALTER TABLE cadastros ADD COLUMN IF NOT EXISTS documento_secundario TEXT NOT NULL DEFAULT '';
+ALTER TABLE cadastros ADD COLUMN IF NOT EXISTS uf TEXT NOT NULL DEFAULT '';
+ALTER TABLE cadastros ADD COLUMN IF NOT EXISTS endereco TEXT NOT NULL DEFAULT '';
+ALTER TABLE cadastros ADD COLUMN IF NOT EXISTS numero TEXT NOT NULL DEFAULT '';
+ALTER TABLE cadastros ADD COLUMN IF NOT EXISTS complemento TEXT NOT NULL DEFAULT '';
+ALTER TABLE cadastros ADD COLUMN IF NOT EXISTS cep TEXT NOT NULL DEFAULT '';
+ALTER TABLE cadastros ADD COLUMN IF NOT EXISTS area_atuacao TEXT NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS almoxarifados (
     id BIGSERIAL PRIMARY KEY,
@@ -119,16 +133,24 @@ pub fn inserir_empresa(
     Ok(row.get(0))
 }
 
-/// Insere um cadastro unificado no PostgreSQL e retorna o ID gerado.
+/// Insere um cadastro unificado no PostgreSQL (campos alinhados a `CADASTROS` do `SysCad.sql`).
 pub fn inserir_cadastro(
     client: &mut Client,
     empresa_id: i64,
+    tipo_cadastro: i16,
     nome_razao: &str,
     documento: &str,
+    documento_secundario: &str,
+    uf: &str,
+    endereco: &str,
+    numero: &str,
+    complemento: &str,
+    cep: &str,
+    area_atuacao: &str,
 ) -> Result<i64, postgres::Error> {
     let row = client.query_one(
-        "INSERT INTO cadastros (empresa_id, nome_razao, documento) VALUES ($1, $2, $3) RETURNING id",
-        &[&empresa_id, &nome_razao, &documento],
+        "INSERT INTO cadastros (empresa_id, tipo_cadastro, nome_razao, documento, documento_secundario, uf, endereco, numero, complemento, cep, area_atuacao) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
+        &[&empresa_id, &tipo_cadastro, &nome_razao, &documento, &documento_secundario, &uf, &endereco, &numero, &complemento, &cep, &area_atuacao],
     )?;
     Ok(row.get(0))
 }
@@ -237,17 +259,24 @@ pub fn atualizar_empresa(
     Ok(())
 }
 
-/// Atualiza os dados de um cadastro no PostgreSQL.
+/// Atualiza os dados completos de um cadastro no PostgreSQL.
 pub fn atualizar_cadastro(
     client: &mut Client,
     cadastro_id: i64,
     tipo_cadastro: i16,
     nome_razao: &str,
     documento: &str,
+    documento_secundario: &str,
+    uf: &str,
+    endereco: &str,
+    numero: &str,
+    complemento: &str,
+    cep: &str,
+    area_atuacao: &str,
 ) -> Result<(), postgres::Error> {
     client.execute(
-        "UPDATE cadastros SET tipo_cadastro = $1, nome_razao = $2, documento = $3 WHERE id = $4",
-        &[&tipo_cadastro, &nome_razao, &documento, &cadastro_id],
+        "UPDATE cadastros SET tipo_cadastro = $1, nome_razao = $2, documento = $3, documento_secundario = $4, uf = $5, endereco = $6, numero = $7, complemento = $8, cep = $9, area_atuacao = $10 WHERE id = $11",
+        &[&tipo_cadastro, &nome_razao, &documento, &documento_secundario, &uf, &endereco, &numero, &complemento, &cep, &area_atuacao, &cadastro_id],
     )?;
     Ok(())
 }

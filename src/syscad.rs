@@ -111,6 +111,20 @@ pub struct CadastroUnificado {
     pub empresa_id: u64,
     pub nome_razao: String,
     pub documento: String,
+    #[serde(default)]
+    pub documento_secundario: String,
+    #[serde(default)]
+    pub uf: String,
+    #[serde(default)]
+    pub endereco: String,
+    #[serde(default)]
+    pub numero: String,
+    #[serde(default)]
+    pub complemento: String,
+    #[serde(default)]
+    pub cep: String,
+    #[serde(default)]
+    pub area_atuacao: String,
     pub papeis: HashSet<PapelCadastro>,
     pub ativo: bool,
 }
@@ -188,6 +202,13 @@ impl SysCadService {
             empresa_id,
             nome_razao: nome_razao.to_string(),
             documento: documento.to_string(),
+            documento_secundario: String::new(),
+            uf: String::new(),
+            endereco: String::new(),
+            numero: String::new(),
+            complemento: String::new(),
+            cep: String::new(),
+            area_atuacao: String::new(),
             papeis: papeis.into_iter().collect(),
             ativo: true,
         };

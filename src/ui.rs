@@ -111,6 +111,13 @@ pub struct ErpApp {
     cad_emp_id: String,
     cad_nome: String,
     cad_doc: String,
+    cad_doc_seq: String,
+    cad_uf: String,
+    cad_end: String,
+    cad_num: String,
+    cad_cmp: String,
+    cad_cep: String,
+    cad_area: String,
     cad_eh_pf: bool,
     cad_papeis: [bool; 4], // Cliente, Fornecedor, Funcionario, Representante
     cad_filtro: String,
@@ -233,6 +240,13 @@ impl Default for ErpApp {
             cad_emp_id: "1".to_string(),
             cad_nome: String::new(),
             cad_doc: String::new(),
+            cad_doc_seq: String::new(),
+            cad_uf: String::new(),
+            cad_end: String::new(),
+            cad_num: String::new(),
+            cad_cmp: String::new(),
+            cad_cep: String::new(),
+            cad_area: String::new(),
             cad_eh_pf: false,
             cad_papeis: [true, false, false, false],
             cad_filtro: String::new(),
@@ -460,6 +474,13 @@ impl eframe::App for ErpApp {
                                         self.cad_edit_id = None;
                                         self.cad_nome.clear();
                                         self.cad_doc.clear();
+                                        self.cad_doc_seq.clear();
+                                        self.cad_uf.clear();
+                                        self.cad_end.clear();
+                                        self.cad_num.clear();
+                                        self.cad_cmp.clear();
+                                        self.cad_cep.clear();
+                                        self.cad_area.clear();
                                         self.cad_eh_pf = false;
                                         self.cad_papeis = [true, false, false, false];
                                         self.cad_drawer_aberto = true;
@@ -536,8 +557,15 @@ impl eframe::App for ErpApp {
                                         self.cad_edit_id = Some(id);
                                         self.cad_emp_id = c.empresa_id.to_string();
                                         self.cad_nome = c.nome_razao.clone();
-                                        self.cad_doc = c.documento.clone();
                                         self.cad_eh_pf = c.documento.len() <= 11;
+                                        self.cad_doc = formatar_documento(&c.documento, self.cad_eh_pf);
+                                        self.cad_doc_seq = c.documento_secundario.clone();
+                                        self.cad_uf = c.uf.clone();
+                                        self.cad_end = c.endereco.clone();
+                                        self.cad_num = c.numero.clone();
+                                        self.cad_cmp = c.complemento.clone();
+                                        self.cad_cep = c.cep.clone();
+                                        self.cad_area = c.area_atuacao.clone();
                                         self.cad_papeis = [
                                             c.papeis.contains(&PapelCadastro::Cliente),
                                             c.papeis.contains(&PapelCadastro::Fornecedor),
@@ -1260,30 +1288,48 @@ impl eframe::App for ErpApp {
                             ui.set_max_width(width - 40.0);
                             ui.heading(if self.cad_edit_id.is_some() { "Editar Cadastro" } else { "Novo Cadastro" });
                             ui.separator();
-                            ui.add_space(8.0);
-                            ui.label("Empresa ID:");
-                            ui.add(egui::TextEdit::singleline(&mut self.cad_emp_id).desired_width(ui.available_width()));
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Tipo:");
-                                ui.radio_value(&mut self.cad_eh_pf, false, "Pessoa Jurídica (CNPJ)");
-                                ui.radio_value(&mut self.cad_eh_pf, true, "Pessoa Física (CPF)");
+                            egui::ScrollArea::vertical().max_height(screen.height() - 120.0).show(ui, |ui| {
+                                ui.add_space(6.0);
+                                ui.label("Empresa ID:");
+                                ui.add(egui::TextEdit::singleline(&mut self.cad_emp_id).desired_width(ui.available_width()));
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Tipo:");
+                                    ui.radio_value(&mut self.cad_eh_pf, false, "PJ (CNPJ)");
+                                    ui.radio_value(&mut self.cad_eh_pf, true, "PF (CPF)");
+                                });
+                                ui.label("Nome / Razão Social:");
+                                ui.add(egui::TextEdit::singleline(&mut self.cad_nome).hint_text("Nome completo ou razão social").desired_width(ui.available_width()));
+                                ui.label(if self.cad_eh_pf { "CPF:" } else { "CNPJ:" });
+                                if ui.add(egui::TextEdit::singleline(&mut self.cad_doc).hint_text(if self.cad_eh_pf { "000.000.000-00" } else { "AA.AAA.AAA/AAAA-00" }).desired_width(ui.available_width())).changed() {
+                                    self.cad_doc = formatar_documento(&self.cad_doc, self.cad_eh_pf);
+                                }
+                                ui.label(if self.cad_eh_pf { "RG:" } else { "Inscrição Estadual:" });
+                                ui.add(egui::TextEdit::singleline(&mut self.cad_doc_seq).desired_width(ui.available_width()));
+                                ui.horizontal(|ui| {
+                                    ui.label("UF:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.cad_uf).hint_text("SP").desired_width(45.0));
+                                    ui.label("CEP:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.cad_cep).hint_text("00000000").desired_width(110.0));
+                                });
+                                ui.label("Endereço:");
+                                ui.add(egui::TextEdit::singleline(&mut self.cad_end).desired_width(ui.available_width()));
+                                ui.horizontal(|ui| {
+                                    ui.label("Nº:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.cad_num).desired_width(60.0));
+                                    ui.label("Compl.:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.cad_cmp).desired_width(140.0));
+                                });
+                                ui.label("Área de Atuação:");
+                                ui.add(egui::TextEdit::singleline(&mut self.cad_area).desired_width(ui.available_width()));
+                                ui.add_space(6.0);
+                                ui.label("Papéis (mesmo CPF/CNPJ pode acumular papéis):");
+                                ui.checkbox(&mut self.cad_papeis[0], "Cliente");
+                                ui.checkbox(&mut self.cad_papeis[1], "Fornecedor");
+                                ui.checkbox(&mut self.cad_papeis[2], "Funcionário");
+                                ui.checkbox(&mut self.cad_papeis[3], "Representante");
                             });
-                            ui.add_space(6.0);
-                            ui.label("Nome / Razão Social:");
-                            ui.add(egui::TextEdit::singleline(&mut self.cad_nome).hint_text("Nome completo ou razão social").desired_width(ui.available_width()));
-                            ui.add_space(6.0);
-                            ui.label(if self.cad_eh_pf { "CPF:" } else { "CNPJ:" });
-                            if ui.add(egui::TextEdit::singleline(&mut self.cad_doc).hint_text(if self.cad_eh_pf { "000.000.000-00" } else { "AA.AAA.AAA/AAAA-00" }).desired_width(ui.available_width())).changed() {
-                                self.cad_doc = formatar_documento(&self.cad_doc, self.cad_eh_pf);
-                            }
-                            ui.add_space(8.0);
-                            ui.label("Papéis (mesmo CPF/CNPJ pode acumular papéis):");
-                            ui.checkbox(&mut self.cad_papeis[0], "Cliente");
-                            ui.checkbox(&mut self.cad_papeis[1], "Fornecedor");
-                            ui.checkbox(&mut self.cad_papeis[2], "Funcionário");
-                            ui.checkbox(&mut self.cad_papeis[3], "Representante");
-                            ui.add_space(16.0);
+                            ui.add_space(12.0);
                             ui.horizontal(|ui| {
                                 let lbl = if self.cad_edit_id.is_some() { "Salvar Alteração" } else { "Salvar" };
                                 if ui.add(egui::Button::new(lbl).fill(ACCENT)).clicked() {
@@ -1301,10 +1347,30 @@ impl eframe::App for ErpApp {
                                         if let Some(c) = self.syscad.cadastros.get_mut(&cid) {
                                             c.nome_razao = self.cad_nome.trim().to_string();
                                             c.documento = doc_limpo.clone();
+                                            c.documento_secundario = self.cad_doc_seq.trim().to_string();
+                                            c.uf = self.cad_uf.trim().to_uppercase();
+                                            c.endereco = self.cad_end.trim().to_string();
+                                            c.numero = self.cad_num.trim().to_string();
+                                            c.complemento = self.cad_cmp.trim().to_string();
+                                            c.cep = self.cad_cep.trim().to_string();
+                                            c.area_atuacao = self.cad_area.trim().to_string();
                                             c.papeis = papeis.into_iter().collect();
                                         }
                                         if let Some(client) = self.db_client.as_mut() {
-                                            let _ = atualizar_cadastro(client, cid as i64, tcad, self.cad_nome.trim(), &doc_limpo);
+                                            let _ = atualizar_cadastro(
+                                                client,
+                                                cid as i64,
+                                                tcad,
+                                                self.cad_nome.trim(),
+                                                &doc_limpo,
+                                                self.cad_doc_seq.trim(),
+                                                &self.cad_uf.trim().to_uppercase(),
+                                                self.cad_end.trim(),
+                                                self.cad_num.trim(),
+                                                self.cad_cmp.trim(),
+                                                self.cad_cep.trim(),
+                                                self.cad_area.trim(),
+                                            );
                                         }
                                         self.mensagem_status = format!("Cadastro #{} atualizado.", cid);
                                         self.cad_edit_id = None;
@@ -1314,8 +1380,30 @@ impl eframe::App for ErpApp {
                                         let eid = self.cad_emp_id.parse::<u64>().unwrap_or(1);
                                         match self.syscad.criar_cadastro(eid, self.cad_nome.trim(), &doc_limpo, papeis) {
                                             Ok(c) => {
+                                                if let Some(cad) = self.syscad.cadastros.get_mut(&c.id) {
+                                                    cad.documento_secundario = self.cad_doc_seq.trim().to_string();
+                                                    cad.uf = self.cad_uf.trim().to_uppercase();
+                                                    cad.endereco = self.cad_end.trim().to_string();
+                                                    cad.numero = self.cad_num.trim().to_string();
+                                                    cad.complemento = self.cad_cmp.trim().to_string();
+                                                    cad.cep = self.cad_cep.trim().to_string();
+                                                    cad.area_atuacao = self.cad_area.trim().to_string();
+                                                }
                                                 if let Some(client) = self.db_client.as_mut() {
-                                                    let _ = inserir_cadastro(client, eid as i64, &c.nome_razao, &c.documento);
+                                                    let _ = inserir_cadastro(
+                                                        client,
+                                                        eid as i64,
+                                                        tcad,
+                                                        &c.nome_razao,
+                                                        &c.documento,
+                                                        self.cad_doc_seq.trim(),
+                                                        &self.cad_uf.trim().to_uppercase(),
+                                                        self.cad_end.trim(),
+                                                        self.cad_num.trim(),
+                                                        self.cad_cmp.trim(),
+                                                        self.cad_cep.trim(),
+                                                        self.cad_area.trim(),
+                                                    );
                                                 }
                                                 self.mensagem_status = format!("Cadastro #{} criado.", c.id);
                                                 self.cad_drawer_aberto = false;
