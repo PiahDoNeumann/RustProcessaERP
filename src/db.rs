@@ -2,6 +2,8 @@
 
 use crate::syscad::{CadastroUnificado, Empresa, PapelCadastro};
 use crate::sysestq::{Almoxarifado, ProdutoEstq};
+use crate::sysfin::{Duplicata, StatusDuplicata};
+use crate::sysped::{PedidoComercial, StatusPedido, TipoPedido};
 use postgres::{Client, NoTls};
 use std::collections::HashSet;
 use std::env;
@@ -84,8 +86,14 @@ CREATE TABLE IF NOT EXISTS pedidos (
     cadastro_id BIGINT NOT NULL REFERENCES cadastros(id),
     tipo TEXT NOT NULL,
     status TEXT NOT NULL,
-    total DOUBLE PRECISION NOT NULL DEFAULT 0
+    total DOUBLE PRECISION NOT NULL DEFAULT 0,
+    numero_externo TEXT NOT NULL DEFAULT '',
+    prazos TEXT NOT NULL DEFAULT '',
+    entrega_parcial BOOLEAN NOT NULL DEFAULT FALSE
 );
+ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS numero_externo TEXT NOT NULL DEFAULT '';
+ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS prazos TEXT NOT NULL DEFAULT '';
+ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS entrega_parcial BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE TABLE IF NOT EXISTS duplicatas (
     id BIGSERIAL PRIMARY KEY,
@@ -182,7 +190,7 @@ pub fn inserir_almoxarifado(
     Ok(row.get(0))
 }
 
-/// Insere um pedido comercial no PostgreSQL e retorna o ID gerado.
+/// Insere um pedido comercial no PostgreSQL (campos alinhados a `PEDIDOS` do `SysPed.sql`) e retorna o ID gerado.
 pub fn inserir_pedido(
     client: &mut Client,
     empresa_id: i64,
@@ -190,10 +198,13 @@ pub fn inserir_pedido(
     tipo: &str,
     status: &str,
     total: f64,
+    numero_externo: &str,
+    prazos: &str,
+    entrega_parcial: bool,
 ) -> Result<i64, postgres::Error> {
     let row = client.query_one(
-        "INSERT INTO pedidos (empresa_id, cadastro_id, tipo, status, total) VALUES ($1, $2, $3, $4, $5) RETURNING id",
-        &[&empresa_id, &cadastro_id, &tipo, &status, &total],
+        "INSERT INTO pedidos (empresa_id, cadastro_id, tipo, status, total, numero_externo, prazos, entrega_parcial) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+        &[&empresa_id, &cadastro_id, &tipo, &status, &total, &numero_externo, &prazos, &entrega_parcial],
     )?;
     Ok(row.get(0))
 }
@@ -450,6 +461,59 @@ pub fn listar_almoxarifados(client: &mut Client) -> Result<Vec<Almoxarifado>, po
             empresa_id: r.get::<_, i64>(1) as u64,
             nome: r.get(2),
             ativo: r.get(3),
+        })
+        .collect())
+}
+
+/// Lista pedidos comerciais cadastrados no PostgreSQL.
+pub fn listar_pedidos(client: &mut Client) -> Result<Vec<PedidoComercial>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, empresa_id, cadastro_id, tipo, status, total, numero_externo, prazos, entrega_parcial FROM pedidos ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let tipo_str: String = r.get(3);
+            let status_str: String = r.get(4);
+            let total: f64 = r.get(5);
+            PedidoComercial {
+                id: r.get::<_, i64>(0) as u64,
+                empresa_id: r.get::<_, i64>(1) as u64,
+                cadastro_id: r.get::<_, i64>(2) as u64,
+                tipo: TipoPedido::from_str_db(&tipo_str),
+                status: StatusPedido::from_str_db(&status_str),
+                numero_externo: r.get(6),
+                prazos: r.get(7),
+                entrega_parcial: r.get(8),
+                total_db: Some(total),
+                itens: Vec::new(),
+                parcelas: Vec::new(),
+                historico: Vec::new(),
+            }
+        })
+        .collect())
+}
+
+/// Lista duplicatas financeiras cadastradas no PostgreSQL.
+pub fn listar_duplicatas(client: &mut Client) -> Result<Vec<Duplicata>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, empresa_id, pedido_id, cadastro_id, numero_parcela, valor, status FROM duplicatas ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let status_str: String = r.get(6);
+            Duplicata {
+                id: r.get::<_, i64>(0) as u64,
+                empresa_id: r.get::<_, i64>(1) as u64,
+                pedido_id: r.get::<_, i64>(2) as u64,
+                cadastro_id: r.get::<_, i64>(3) as u64,
+                numero_parcela: r.get::<_, i32>(4) as u32,
+                valor: r.get(5),
+                status: StatusDuplicata::from_str_db(&status_str),
+            }
         })
         .collect())
 }

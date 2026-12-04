@@ -11,6 +11,16 @@ pub enum StatusDuplicata {
     Cancelada,
 }
 
+impl StatusDuplicata {
+    pub fn from_str_db(s: &str) -> Self {
+        match s {
+            "Paga" => StatusDuplicata::Paga,
+            "Cancelada" => StatusDuplicata::Cancelada,
+            _ => StatusDuplicata::Aberta,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TipoLancamento {
     Efetivo,
@@ -154,6 +164,12 @@ impl SysFinService {
                 valor,
                 historico: format!("Previsão Pedido #{}", pedido_id),
             });
+        }
+    }
+
+    pub fn sincronizar_ids(&mut self) {
+        if let Some(&max_id) = self.duplicatas.keys().max() {
+            self.next_dup_id = self.next_dup_id.max(max_id + 1);
         }
     }
 }

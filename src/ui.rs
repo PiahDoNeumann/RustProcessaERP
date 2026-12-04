@@ -11,7 +11,8 @@ use crate::db::{
     atualizar_produto, atualizar_status_duplicata, atualizar_status_pedido, conectar_e_migrar,
     inserir_almoxarifado, inserir_cadastro, inserir_duplicata, inserir_empresa,
     inserir_ordem_servico, inserir_pedido, inserir_produto, listar_almoxarifados,
-    listar_cadastros, listar_empresas, listar_produtos, DbConfig,
+    listar_cadastros, listar_duplicatas, listar_empresas, listar_pedidos, listar_produtos,
+    DbConfig,
 };
 use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
 use crate::syscad::{formatar_documento, limpar_documento, PapelCadastro, SysCadService};
@@ -140,10 +141,17 @@ pub struct ErpApp {
     mov_qtd: String,
 
     // SysPed
+    ped_drawer_aberto: bool,
+    ped_filtro: String,
+    ped_tipo: TipoPedido,
     ped_cad_id: String,
     ped_prod_id: String,
     ped_qtd: String,
     ped_valor: String,
+    ped_desc: String,
+    ped_num_extr: String,
+    ped_prazos: String,
+    ped_entr_parc: bool,
 
     // SysFin
     fin_ped_id: String,
@@ -179,7 +187,7 @@ impl Default for ErpApp {
             .ok()
             .and_then(|s| serde_json::from_str::<PersistenciaDados>(&s).ok());
 
-        let (mut syscad, mut sysestq, sysped, sysfin, syssrv, sysctb, systrans, syscrm, pdv) = match dados {
+        let (mut syscad, mut sysestq, mut sysped, mut sysfin, syssrv, sysctb, systrans, syscrm, pdv) = match dados {
             Some(d) => (d.syscad, d.sysestq, d.sysped, d.sysfin, d.syssrv, d.sysctb, d.systrans, d.syscrm, d.pdv),
             None => (
                 SysCadService::new(),
@@ -226,8 +234,25 @@ impl Default for ErpApp {
                     sysestq.almoxarifados.insert(almox.id, almox);
                 }
             }
+            if let Ok(peds) = listar_pedidos(client) {
+                for mut ped in peds {
+                    if let Some(local) = sysped.pedidos.get(&ped.id) {
+                        ped.itens = local.itens.clone();
+                        ped.parcelas = local.parcelas.clone();
+                        ped.historico = local.historico.clone();
+                    }
+                    sysped.pedidos.insert(ped.id, ped);
+                }
+            }
+            if let Ok(dups) = listar_duplicatas(client) {
+                for dup in dups {
+                    sysfin.duplicatas.insert(dup.id, dup);
+                }
+            }
             syscad.sincronizar_ids();
             sysestq.sincronizar_ids();
+            sysped.sincronizar_ids();
+            sysfin.sincronizar_ids();
         }
 
         Self {
@@ -290,10 +315,17 @@ impl Default for ErpApp {
             mov_prod_id: "1".to_string(),
             mov_almox_id: "1".to_string(),
             mov_qtd: "1".to_string(),
+            ped_drawer_aberto: false,
+            ped_filtro: String::new(),
+            ped_tipo: TipoPedido::Venda,
             ped_cad_id: "1".to_string(),
             ped_prod_id: "1".to_string(),
             ped_qtd: "1".to_string(),
             ped_valor: "100.00".to_string(),
+            ped_desc: "0.00".to_string(),
+            ped_num_extr: String::new(),
+            ped_prazos: "30".to_string(),
+            ped_entr_parc: false,
             fin_ped_id: "1".to_string(),
             fin_cad_id: "1".to_string(),
             fin_valor: "100.00".to_string(),
@@ -836,92 +868,121 @@ impl eframe::App for ErpApp {
                         }
                     }
                     Aba::SysPed => {
-                        ui.heading("SysPed — Pedidos Comerciais");
-                        ui.add_space(6.0);
-                        Self::card_frame().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Cad ID:");
-                                ui.add(egui::TextEdit::singleline(&mut self.ped_cad_id).desired_width(50.0));
-                                ui.label("Prod ID:");
-                                ui.add(egui::TextEdit::singleline(&mut self.ped_prod_id).desired_width(50.0));
-                                ui.label("Qtd:");
-                                ui.add(egui::TextEdit::singleline(&mut self.ped_qtd).desired_width(50.0));
-                                ui.label("Valor:");
-                                ui.add(egui::TextEdit::singleline(&mut self.ped_valor).desired_width(70.0));
-                                if ui.add(egui::Button::new("Novo Pedido").fill(ACCENT)).clicked() {
-                                    let cid = self.ped_cad_id.parse::<u64>().unwrap_or(1);
-                                    let pid = self.ped_prod_id.parse::<u64>().unwrap_or(1);
-                                    let qtd = self.ped_qtd.parse::<f64>().unwrap_or(1.0);
-                                    let val = self.ped_valor.parse::<f64>().unwrap_or(0.0);
-                                    let op = self.sessao.as_ref().map(|s| s.login.as_str()).unwrap_or("admin");
-                                    match self.sysped.criar_pedido(
-                                        1,
-                                        cid,
-                                        TipoPedido::Venda,
-                                        vec![ItemPedidoComercial { produto_id: pid, quantidade: qtd, valor_unitario: val, desconto: 0.0 }],
-                                        op,
-                                    ) {
-                                        Ok(p) => {
-                                            if let Some(client) = self.db_client.as_mut() {
-                                                let _ = inserir_pedido(client, 1, cid as i64, "Venda", "Aberto", p.total());
-                                            }
-                                            self.mensagem_status = format!("Pedido #{} criado.", p.id);
-                                            self.salvar_dados();
-                                        }
-                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
-                                    }
+                        #[derive(Clone, Copy)]
+                        enum AcaoPedido {
+                            Liberar,
+                            Faturar,
+                            Cancelar,
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.heading("SysPed — Pedidos Comerciais");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(egui::Button::new("+ Novo Pedido").fill(ACCENT)).clicked() {
+                                    self.ped_num_extr.clear();
+                                    self.ped_desc = "0.00".to_string();
+                                    self.ped_entr_parc = false;
+                                    self.ped_drawer_aberto = true;
                                 }
                             });
                         });
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         Self::card_frame().show(ui, |ui| {
-                            let mut acao: Option<(u64, bool)> = None;
-                            egui::Grid::new("grid_sysped").striped(true).num_columns(5).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Buscar:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.ped_filtro)
+                                        .hint_text("ID, cadastro ou nº externo...")
+                                        .desired_width(260.0),
+                                );
+                            });
+                            ui.separator();
+                            let filtro = self.ped_filtro.to_lowercase();
+                            let mut peds_ord: Vec<_> = self.sysped.pedidos.values().cloned().collect();
+                            peds_ord.sort_by_key(|p| p.id);
+                            let mut acao: Option<(u64, AcaoPedido)> = None;
+                            egui::Grid::new("grid_sysped").striped(true).num_columns(7).show(ui, |ui| {
                                 ui.strong("ID");
+                                ui.strong("Tipo");
                                 ui.strong("Cadastro");
+                                ui.strong("Nº Ext.");
                                 ui.strong("Status");
                                 ui.strong("Total");
                                 ui.strong("Ações");
                                 ui.end_row();
-                                for p in self.sysped.pedidos.values() {
+                                for p in peds_ord {
+                                    if !filtro.is_empty()
+                                        && !p.id.to_string().contains(&filtro)
+                                        && !p.cadastro_id.to_string().contains(&filtro)
+                                        && !p.numero_externo.to_lowercase().contains(&filtro)
+                                    {
+                                        continue;
+                                    }
                                     ui.label(format!("#{}", p.id));
+                                    ui.label(p.tipo.as_str());
                                     ui.label(format!("Cad #{}", p.cadastro_id));
-                                    ui.label(format!("{:?}", p.status));
+                                    ui.label(&p.numero_externo);
+                                    ui.label(p.status.as_str());
                                     ui.label(format!("R$ {:.2}", p.total()));
                                     ui.horizontal(|ui| {
                                         if ui.button("Liberar").clicked() {
-                                            acao = Some((p.id, true));
+                                            acao = Some((p.id, AcaoPedido::Liberar));
                                         }
                                         if ui.button("Faturar").clicked() {
-                                            acao = Some((p.id, false));
+                                            acao = Some((p.id, AcaoPedido::Faturar));
+                                        }
+                                        if ui.button("Cancelar").clicked() {
+                                            acao = Some((p.id, AcaoPedido::Cancelar));
                                         }
                                     });
                                     ui.end_row();
                                 }
                             });
-                            if let Some((id, liberar)) = acao {
+                            if let Some((id, op_ped)) = acao {
                                 let op = self.sessao.as_ref().map(|s| s.login.as_str()).unwrap_or("admin");
-                                let res = if liberar {
-                                    self.sysped.liberar_pedido(id, op)
-                                } else {
-                                    let (total, cad_id) = self.sysped.pedidos.get(&id).map(|p| (p.total(), p.cadastro_id)).unwrap_or((0.0, 1));
-                                    let r = self.sysped.faturar_pedido(id, vec![ParcelaPedido { numero: 1, valor: total, dias_vencimento: 30 }], op);
-                                    if r.is_ok() {
-                                        // Regra do Delphi: faturamento gera duplicata automaticamente no SysFin
-                                        let _ = self.sysfin.emitir_duplicata(1, id, cad_id, 1, total);
-                                        if let Some(client) = self.db_client.as_mut() {
-                                            let _ = inserir_duplicata(client, 1, id as i64, cad_id as i64, 1, total, "Aberta");
+                                let (res, novo_status) = match op_ped {
+                                    AcaoPedido::Liberar => (self.sysped.liberar_pedido(id, op), "Liberado"),
+                                    AcaoPedido::Faturar => {
+                                        let (total, cad_id) = self
+                                            .sysped
+                                            .pedidos
+                                            .get(&id)
+                                            .map(|p| (p.total(), p.cadastro_id))
+                                            .unwrap_or((0.0, 1));
+                                        let r = self.sysped.faturar_pedido(
+                                            id,
+                                            vec![ParcelaPedido {
+                                                numero: 1,
+                                                valor: total,
+                                                dias_vencimento: 30,
+                                            }],
+                                            op,
+                                        );
+                                        if r.is_ok() {
+                                            // Regra do Delphi: faturamento gera duplicata automaticamente no SysFin
+                                            let _ = self.sysfin.emitir_duplicata(1, id, cad_id, 1, total);
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let _ = inserir_duplicata(
+                                                    client,
+                                                    1,
+                                                    id as i64,
+                                                    cad_id as i64,
+                                                    1,
+                                                    total,
+                                                    "Aberta",
+                                                );
+                                            }
                                         }
+                                        (r, "Faturado")
                                     }
-                                    r
+                                    AcaoPedido::Cancelar => (self.sysped.cancelar_pedido(id, op), "Cancelado"),
                                 };
                                 match res {
                                     Ok(()) => {
                                         if let Some(client) = self.db_client.as_mut() {
-                                            let st = if liberar { "Liberado" } else { "Faturado" };
-                                            let _ = atualizar_status_pedido(client, id as i64, st);
+                                            let _ = atualizar_status_pedido(client, id as i64, novo_status);
                                         }
-                                        self.mensagem_status = format!("Pedido #{} atualizado.", id);
+                                        self.mensagem_status = format!("Pedido #{} -> {}.", id, novo_status);
                                         self.salvar_dados();
                                     }
                                     Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
@@ -1253,12 +1314,14 @@ impl eframe::App for ErpApp {
         // Backdrop modal para fechar SlideOver ao clicar fora ou pressionar Esc
         let drawer_aberto = (self.aba_ativa == Aba::SysCad
             && (self.emp_drawer_aberto || self.cad_drawer_aberto))
-            || (self.aba_ativa == Aba::SysEstq && self.prod_drawer_aberto);
+            || (self.aba_ativa == Aba::SysEstq && self.prod_drawer_aberto)
+            || (self.aba_ativa == Aba::SysPed && self.ped_drawer_aberto);
         if drawer_aberto {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.emp_drawer_aberto = false;
                 self.cad_drawer_aberto = false;
                 self.prod_drawer_aberto = false;
+                self.ped_drawer_aberto = false;
                 self.emp_edit_id = None;
                 self.cad_edit_id = None;
                 self.prod_edit_id = None;
@@ -1275,6 +1338,7 @@ impl eframe::App for ErpApp {
                         self.emp_drawer_aberto = false;
                         self.cad_drawer_aberto = false;
                         self.prod_drawer_aberto = false;
+                        self.ped_drawer_aberto = false;
                         self.emp_edit_id = None;
                         self.cad_edit_id = None;
                         self.prod_edit_id = None;
@@ -1692,6 +1756,124 @@ impl eframe::App for ErpApp {
                                 if ui.button("Fechar").clicked() {
                                     self.prod_drawer_aberto = false;
                                     self.prod_edit_id = None;
+                                }
+                            });
+                        });
+                });
+        }
+
+        // SlideOver direito para Novo Pedido (Order::Foreground acima do backdrop)
+        if self.aba_ativa == Aba::SysPed && self.ped_drawer_aberto {
+            let screen = ctx.screen_rect();
+            let width = 360.0;
+            egui::Area::new(egui::Id::new("slideover_pedido"))
+                .fixed_pos(egui::pos2(screen.max.x - width, screen.min.y))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(BG_PANEL)
+                        .inner_margin(egui::Margin::same(20.0))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 69)))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(width - 40.0, screen.height() - 40.0));
+                            ui.set_max_width(width - 40.0);
+                            ui.heading("Novo Pedido");
+                            ui.separator();
+                            egui::ScrollArea::vertical().max_height(screen.height() - 120.0).show(ui, |ui| {
+                                ui.add_space(6.0);
+                                ui.label("Tipo de Pedido:");
+                                egui::ComboBox::from_id_salt("ped_tipo_cb")
+                                    .selected_text(self.ped_tipo.as_str())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.ped_tipo, TipoPedido::Venda, "Venda");
+                                        ui.selectable_value(&mut self.ped_tipo, TipoPedido::Orcamento, "Orcamento");
+                                        ui.selectable_value(&mut self.ped_tipo, TipoPedido::Compra, "Compra");
+                                        ui.selectable_value(&mut self.ped_tipo, TipoPedido::Exportacao, "Exportacao");
+                                        ui.selectable_value(&mut self.ped_tipo, TipoPedido::Filial, "Filial");
+                                        ui.selectable_value(&mut self.ped_tipo, TipoPedido::Internet, "Internet");
+                                        ui.selectable_value(&mut self.ped_tipo, TipoPedido::Assistencia, "Assistencia");
+                                    });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Cadastro ID:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.ped_cad_id).desired_width(70.0));
+                                    ui.label("Produto ID:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.ped_prod_id).desired_width(70.0));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Qtd:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.ped_qtd).desired_width(60.0));
+                                    ui.label("Valor:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.ped_valor).desired_width(75.0));
+                                    ui.label("Desc:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.ped_desc).desired_width(60.0));
+                                });
+                                ui.label("Nº Externo (NUM_EXTR):");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.ped_num_extr)
+                                        .hint_text("Ordem / referência externa")
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.label("Prazos (LST_PRZ):");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.ped_prazos)
+                                        .hint_text("Ex: 30/60/90")
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.add_space(6.0);
+                                ui.checkbox(&mut self.ped_entr_parc, "Entrega parcial (FLAG_ENTR_PARC)");
+                            });
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(egui::Button::new("Salvar").fill(ACCENT)).clicked() {
+                                    let cid = self.ped_cad_id.parse::<u64>().unwrap_or(1);
+                                    let pid = self.ped_prod_id.parse::<u64>().unwrap_or(1);
+                                    let qtd = self.ped_qtd.parse::<f64>().unwrap_or(0.0);
+                                    let val = self.ped_valor.parse::<f64>().unwrap_or(0.0);
+                                    let desc = self.ped_desc.parse::<f64>().unwrap_or(0.0);
+                                    let op = self.sessao.as_ref().map(|s| s.login.as_str()).unwrap_or("admin");
+                                    match self.sysped.criar_pedido(
+                                        1,
+                                        cid,
+                                        self.ped_tipo,
+                                        vec![ItemPedidoComercial {
+                                            produto_id: pid,
+                                            quantidade: qtd,
+                                            valor_unitario: val,
+                                            desconto: desc,
+                                        }],
+                                        op,
+                                    ) {
+                                        Ok(p) => {
+                                            let num_extr = self.ped_num_extr.trim().to_string();
+                                            let prazos = self.ped_prazos.trim().to_string();
+                                            if let Some(ped) = self.sysped.pedidos.get_mut(&p.id) {
+                                                ped.numero_externo = num_extr.clone();
+                                                ped.prazos = prazos.clone();
+                                                ped.entrega_parcial = self.ped_entr_parc;
+                                            }
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let _ = inserir_pedido(
+                                                    client,
+                                                    1,
+                                                    cid as i64,
+                                                    p.tipo.as_str(),
+                                                    "Aberto",
+                                                    p.total(),
+                                                    &num_extr,
+                                                    &prazos,
+                                                    self.ped_entr_parc,
+                                                );
+                                            }
+                                            self.mensagem_status = format!("Pedido #{} criado.", p.id);
+                                            self.ped_drawer_aberto = false;
+                                            self.salvar_dados();
+                                        }
+                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                    }
+                                }
+                                if ui.button("Fechar").clicked() {
+                                    self.ped_drawer_aberto = false;
                                 }
                             });
                         });
