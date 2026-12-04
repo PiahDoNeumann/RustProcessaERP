@@ -84,7 +84,23 @@ impl PermissoesPrograma {
 pub struct Empresa {
     pub id: u64,
     pub razao_social: String,
+    #[serde(default)]
+    pub nome_fantasia: String,
     pub cnpj: String,
+    #[serde(default)]
+    pub inscricao_estadual: String,
+    #[serde(default)]
+    pub uf: String,
+    #[serde(default)]
+    pub endereco: String,
+    #[serde(default)]
+    pub numero: String,
+    #[serde(default)]
+    pub complemento: String,
+    #[serde(default)]
+    pub cep: String,
+    #[serde(default)]
+    pub telefone_comercial: String,
     pub ativa: bool,
 }
 
@@ -133,7 +149,15 @@ impl SysCadService {
         let emp = Empresa {
             id,
             razao_social: razao_social.to_string(),
+            nome_fantasia: String::new(),
             cnpj: cnpj.to_string(),
+            inscricao_estadual: String::new(),
+            uf: String::new(),
+            endereco: String::new(),
+            numero: String::new(),
+            complemento: String::new(),
+            cep: String::new(),
+            telefone_comercial: String::new(),
             ativa: true,
         };
         self.empresas.insert(id, emp.clone());

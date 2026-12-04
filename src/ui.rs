@@ -101,6 +101,13 @@ pub struct ErpApp {
     emp_razao: String,
     emp_fantasia: String,
     emp_cnpj: String,
+    emp_ie: String,
+    emp_uf: String,
+    emp_end: String,
+    emp_num: String,
+    emp_cmp: String,
+    emp_cep: String,
+    emp_fone: String,
     cad_emp_id: String,
     cad_nome: String,
     cad_doc: String,
@@ -216,6 +223,13 @@ impl Default for ErpApp {
             emp_razao: String::new(),
             emp_fantasia: String::new(),
             emp_cnpj: String::new(),
+            emp_ie: String::new(),
+            emp_uf: String::new(),
+            emp_end: String::new(),
+            emp_num: String::new(),
+            emp_cmp: String::new(),
+            emp_cep: String::new(),
+            emp_fone: String::new(),
             cad_emp_id: "1".to_string(),
             cad_nome: String::new(),
             cad_doc: String::new(),
@@ -570,10 +584,20 @@ impl eframe::App for ErpApp {
                                     }
                                 });
                                 if let Some((id, razao, cnpj)) = editar_emp {
-                                    self.emp_edit_id = Some(id);
-                                    self.emp_razao = razao;
-                                    self.emp_cnpj = cnpj;
-                                    self.emp_drawer_aberto = true;
+                                    if let Some(emp) = self.syscad.empresas.get(&id) {
+                                        self.emp_edit_id = Some(id);
+                                        self.emp_razao = razao;
+                                        self.emp_fantasia = emp.nome_fantasia.clone();
+                                        self.emp_cnpj = formatar_documento(&cnpj, false);
+                                        self.emp_ie = emp.inscricao_estadual.clone();
+                                        self.emp_uf = emp.uf.clone();
+                                        self.emp_end = emp.endereco.clone();
+                                        self.emp_num = emp.numero.clone();
+                                        self.emp_cmp = emp.complemento.clone();
+                                        self.emp_cep = emp.cep.clone();
+                                        self.emp_fone = emp.telefone_comercial.clone();
+                                        self.emp_drawer_aberto = true;
+                                    }
                                 }
                             });
                         }
@@ -1104,18 +1128,36 @@ impl eframe::App for ErpApp {
                             ui.set_max_width(width - 40.0);
                             ui.heading(if self.emp_edit_id.is_some() { "Editar Empresa" } else { "Nova Empresa" });
                             ui.separator();
-                            ui.add_space(8.0);
-                            ui.label("Razão Social:");
-                            ui.add(egui::TextEdit::singleline(&mut self.emp_razao).hint_text("Ex: Processa Ltda").desired_width(ui.available_width()));
-                            ui.add_space(6.0);
-                            ui.label("Nome Fantasia:");
-                            ui.add(egui::TextEdit::singleline(&mut self.emp_fantasia).hint_text("Nome fantasia").desired_width(ui.available_width()));
-                            ui.add_space(6.0);
-                            ui.label("CNPJ:");
-                            if ui.add(egui::TextEdit::singleline(&mut self.emp_cnpj).hint_text("00.000.000/0001-00 ou alfanumérico").desired_width(ui.available_width())).changed() {
-                                self.emp_cnpj = formatar_documento(&self.emp_cnpj, false);
-                            }
-                            ui.add_space(16.0);
+                            egui::ScrollArea::vertical().max_height(screen.height() - 120.0).show(ui, |ui| {
+                                ui.add_space(6.0);
+                                ui.label("Razão Social:");
+                                ui.add(egui::TextEdit::singleline(&mut self.emp_razao).hint_text("Ex: Processa Ltda").desired_width(ui.available_width()));
+                                ui.label("Nome Fantasia:");
+                                ui.add(egui::TextEdit::singleline(&mut self.emp_fantasia).hint_text("Nome fantasia").desired_width(ui.available_width()));
+                                ui.label("CNPJ:");
+                                if ui.add(egui::TextEdit::singleline(&mut self.emp_cnpj).hint_text("00.000.000/0001-00 ou alfanumérico").desired_width(ui.available_width())).changed() {
+                                    self.emp_cnpj = formatar_documento(&self.emp_cnpj, false);
+                                }
+                                ui.label("Inscrição Estadual:");
+                                ui.add(egui::TextEdit::singleline(&mut self.emp_ie).desired_width(ui.available_width()));
+                                ui.horizontal(|ui| {
+                                    ui.label("UF:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.emp_uf).hint_text("SP").desired_width(45.0));
+                                    ui.label("CEP:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.emp_cep).hint_text("00000000").desired_width(110.0));
+                                });
+                                ui.label("Endereço:");
+                                ui.add(egui::TextEdit::singleline(&mut self.emp_end).desired_width(ui.available_width()));
+                                ui.horizontal(|ui| {
+                                    ui.label("Nº:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.emp_num).desired_width(60.0));
+                                    ui.label("Compl.:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.emp_cmp).desired_width(140.0));
+                                });
+                                ui.label("Telefone Comercial:");
+                                ui.add(egui::TextEdit::singleline(&mut self.emp_fone).desired_width(ui.available_width()));
+                            });
+                            ui.add_space(12.0);
                             ui.horizontal(|ui| {
                                 let lbl = if self.emp_edit_id.is_some() { "Salvar Alteração" } else { "Salvar" };
                                 if ui.add(egui::Button::new(lbl).fill(ACCENT)).clicked() {
@@ -1125,10 +1167,31 @@ impl eframe::App for ErpApp {
                                     } else if let Some(eid) = self.emp_edit_id {
                                         if let Some(emp) = self.syscad.empresas.get_mut(&eid) {
                                             emp.razao_social = self.emp_razao.trim().to_string();
+                                            emp.nome_fantasia = self.emp_fantasia.trim().to_string();
                                             emp.cnpj = cnpj_limpo.clone();
+                                            emp.inscricao_estadual = self.emp_ie.trim().to_string();
+                                            emp.uf = self.emp_uf.trim().to_uppercase();
+                                            emp.endereco = self.emp_end.trim().to_string();
+                                            emp.numero = self.emp_num.trim().to_string();
+                                            emp.complemento = self.emp_cmp.trim().to_string();
+                                            emp.cep = self.emp_cep.trim().to_string();
+                                            emp.telefone_comercial = self.emp_fone.trim().to_string();
                                         }
                                         if let Some(client) = self.db_client.as_mut() {
-                                            let _ = atualizar_empresa(client, eid as i64, self.emp_razao.trim(), self.emp_fantasia.trim(), &cnpj_limpo);
+                                            let _ = atualizar_empresa(
+                                                client,
+                                                eid as i64,
+                                                self.emp_razao.trim(),
+                                                self.emp_fantasia.trim(),
+                                                &cnpj_limpo,
+                                                self.emp_ie.trim(),
+                                                &self.emp_uf.trim().to_uppercase(),
+                                                self.emp_end.trim(),
+                                                self.emp_num.trim(),
+                                                self.emp_cmp.trim(),
+                                                self.emp_cep.trim(),
+                                                self.emp_fone.trim(),
+                                            );
                                         }
                                         self.mensagem_status = format!("Empresa #{} atualizada.", eid);
                                         self.emp_edit_id = None;
@@ -1137,8 +1200,31 @@ impl eframe::App for ErpApp {
                                     } else {
                                         match self.syscad.criar_empresa(self.emp_razao.trim(), &cnpj_limpo) {
                                             Ok(e) => {
+                                                if let Some(emp) = self.syscad.empresas.get_mut(&e.id) {
+                                                    emp.nome_fantasia = self.emp_fantasia.trim().to_string();
+                                                    emp.inscricao_estadual = self.emp_ie.trim().to_string();
+                                                    emp.uf = self.emp_uf.trim().to_uppercase();
+                                                    emp.endereco = self.emp_end.trim().to_string();
+                                                    emp.numero = self.emp_num.trim().to_string();
+                                                    emp.complemento = self.emp_cmp.trim().to_string();
+                                                    emp.cep = self.emp_cep.trim().to_string();
+                                                    emp.telefone_comercial = self.emp_fone.trim().to_string();
+                                                }
                                                 if let Some(client) = self.db_client.as_mut() {
-                                                    let _ = inserir_empresa(client, &e.razao_social, self.emp_fantasia.trim(), &e.cnpj, 0);
+                                                    let _ = inserir_empresa(
+                                                        client,
+                                                        &e.razao_social,
+                                                        self.emp_fantasia.trim(),
+                                                        &e.cnpj,
+                                                        self.emp_ie.trim(),
+                                                        &self.emp_uf.trim().to_uppercase(),
+                                                        self.emp_end.trim(),
+                                                        self.emp_num.trim(),
+                                                        self.emp_cmp.trim(),
+                                                        self.emp_cep.trim(),
+                                                        self.emp_fone.trim(),
+                                                        0,
+                                                    );
                                                 }
                                                 self.mensagem_status = format!("Empresa #{} criada.", e.id);
                                                 self.emp_drawer_aberto = false;

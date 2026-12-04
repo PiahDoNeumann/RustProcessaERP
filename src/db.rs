@@ -10,11 +10,27 @@ CREATE TABLE IF NOT EXISTS empresas (
     razao_social TEXT NOT NULL,
     nome_fantasia TEXT NOT NULL DEFAULT '',
     cnpj TEXT NOT NULL UNIQUE,
+    inscricao_estadual TEXT NOT NULL DEFAULT '',
+    uf TEXT NOT NULL DEFAULT '',
+    endereco TEXT NOT NULL DEFAULT '',
+    numero TEXT NOT NULL DEFAULT '',
+    complemento TEXT NOT NULL DEFAULT '',
+    cep TEXT NOT NULL DEFAULT '',
+    codigo_atividade TEXT NOT NULL DEFAULT '',
+    telefone_comercial TEXT NOT NULL DEFAULT '',
     tipo_empresa SMALLINT NOT NULL DEFAULT 0,
     ativa BOOLEAN NOT NULL DEFAULT TRUE
 );
 ALTER TABLE empresas ADD COLUMN IF NOT EXISTS nome_fantasia TEXT NOT NULL DEFAULT '';
 ALTER TABLE empresas ADD COLUMN IF NOT EXISTS tipo_empresa SMALLINT NOT NULL DEFAULT 0;
+ALTER TABLE empresas ADD COLUMN IF NOT EXISTS inscricao_estadual TEXT NOT NULL DEFAULT '';
+ALTER TABLE empresas ADD COLUMN IF NOT EXISTS uf TEXT NOT NULL DEFAULT '';
+ALTER TABLE empresas ADD COLUMN IF NOT EXISTS endereco TEXT NOT NULL DEFAULT '';
+ALTER TABLE empresas ADD COLUMN IF NOT EXISTS numero TEXT NOT NULL DEFAULT '';
+ALTER TABLE empresas ADD COLUMN IF NOT EXISTS complemento TEXT NOT NULL DEFAULT '';
+ALTER TABLE empresas ADD COLUMN IF NOT EXISTS cep TEXT NOT NULL DEFAULT '';
+ALTER TABLE empresas ADD COLUMN IF NOT EXISTS codigo_atividade TEXT NOT NULL DEFAULT '';
+ALTER TABLE empresas ADD COLUMN IF NOT EXISTS telefone_comercial TEXT NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS cadastros (
     id BIGSERIAL PRIMARY KEY,
@@ -81,17 +97,24 @@ pub fn conectar_e_migrar(url: &str) -> Result<Client, postgres::Error> {
     Ok(client)
 }
 
-/// Insere uma empresa no PostgreSQL (campos alinhados a `EMPRESAS`: `RAZ_SOC`, `NOM_FAN`, `CNPJ_EMP`, `TIP_EMP`).
+/// Insere uma empresa no PostgreSQL (campos alinhados a `EMPRESAS` do `SysMan.sql`).
 pub fn inserir_empresa(
     client: &mut Client,
     razao_social: &str,
     nome_fantasia: &str,
     cnpj: &str,
+    inscricao_estadual: &str,
+    uf: &str,
+    endereco: &str,
+    numero: &str,
+    complemento: &str,
+    cep: &str,
+    telefone_comercial: &str,
     tipo_empresa: i16,
 ) -> Result<i64, postgres::Error> {
     let row = client.query_one(
-        "INSERT INTO empresas (razao_social, nome_fantasia, cnpj, tipo_empresa) VALUES ($1, $2, $3, $4) RETURNING id",
-        &[&razao_social, &nome_fantasia, &cnpj, &tipo_empresa],
+        "INSERT INTO empresas (razao_social, nome_fantasia, cnpj, inscricao_estadual, uf, endereco, numero, complemento, cep, telefone_comercial, tipo_empresa) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
+        &[&razao_social, &nome_fantasia, &cnpj, &inscricao_estadual, &uf, &endereco, &numero, &complemento, &cep, &telefone_comercial, &tipo_empresa],
     )?;
     Ok(row.get(0))
 }
@@ -192,17 +215,24 @@ pub fn listar_cadastros(client: &mut Client) -> Result<Vec<(i64, i64, String, St
         .collect())
 }
 
-/// Atualiza os dados de uma empresa no PostgreSQL.
+/// Atualiza os dados completos de uma empresa no PostgreSQL.
 pub fn atualizar_empresa(
     client: &mut Client,
     empresa_id: i64,
     razao_social: &str,
     nome_fantasia: &str,
     cnpj: &str,
+    inscricao_estadual: &str,
+    uf: &str,
+    endereco: &str,
+    numero: &str,
+    complemento: &str,
+    cep: &str,
+    telefone_comercial: &str,
 ) -> Result<(), postgres::Error> {
     client.execute(
-        "UPDATE empresas SET razao_social = $1, nome_fantasia = $2, cnpj = $3 WHERE id = $4",
-        &[&razao_social, &nome_fantasia, &cnpj, &empresa_id],
+        "UPDATE empresas SET razao_social = $1, nome_fantasia = $2, cnpj = $3, inscricao_estadual = $4, uf = $5, endereco = $6, numero = $7, complemento = $8, cep = $9, telefone_comercial = $10 WHERE id = $11",
+        &[&razao_social, &nome_fantasia, &cnpj, &inscricao_estadual, &uf, &endereco, &numero, &complemento, &cep, &telefone_comercial, &empresa_id],
     )?;
     Ok(())
 }
