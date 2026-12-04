@@ -4,6 +4,7 @@ use crate::syscad::{CadastroUnificado, Empresa, PapelCadastro};
 use crate::sysestq::{Almoxarifado, ProdutoEstq};
 use crate::sysfin::{Duplicata, StatusDuplicata};
 use crate::sysped::{PedidoComercial, StatusPedido, TipoPedido};
+use crate::syssrv::{OrdemServico, StatusOrdemServico};
 use postgres::{Client, NoTls};
 use std::collections::HashSet;
 use std::env;
@@ -102,16 +103,26 @@ CREATE TABLE IF NOT EXISTS duplicatas (
     cadastro_id BIGINT NOT NULL REFERENCES cadastros(id),
     numero_parcela INT NOT NULL,
     valor DOUBLE PRECISION NOT NULL,
+    numero_boleto TEXT NOT NULL DEFAULT '',
+    data_vencimento TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL
 );
+ALTER TABLE duplicatas ADD COLUMN IF NOT EXISTS numero_boleto TEXT NOT NULL DEFAULT '';
+ALTER TABLE duplicatas ADD COLUMN IF NOT EXISTS data_vencimento TEXT NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS ordens_servico (
     id BIGSERIAL PRIMARY KEY,
     empresa_id BIGINT NOT NULL REFERENCES empresas(id),
     cadastro_id BIGINT NOT NULL REFERENCES cadastros(id),
     descricao_problema TEXT NOT NULL,
+    data_inicio TEXT NOT NULL DEFAULT '',
+    data_fim TEXT NOT NULL DEFAULT '',
+    prazos TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL
 );
+ALTER TABLE ordens_servico ADD COLUMN IF NOT EXISTS data_inicio TEXT NOT NULL DEFAULT '';
+ALTER TABLE ordens_servico ADD COLUMN IF NOT EXISTS data_fim TEXT NOT NULL DEFAULT '';
+ALTER TABLE ordens_servico ADD COLUMN IF NOT EXISTS prazos TEXT NOT NULL DEFAULT '';
 "#;
 
 /// Configuração de conexão PostgreSQL via `DATABASE_URL`.
@@ -209,7 +220,7 @@ pub fn inserir_pedido(
     Ok(row.get(0))
 }
 
-/// Insere uma duplicata financeira no PostgreSQL e retorna o ID gerado.
+/// Insere uma duplicata financeira no PostgreSQL (campos alinhados a `DUPLICATAS` do `Sysfat.sql`) e retorna o ID gerado.
 pub fn inserir_duplicata(
     client: &mut Client,
     empresa_id: i64,
@@ -217,26 +228,31 @@ pub fn inserir_duplicata(
     cadastro_id: i64,
     numero_parcela: i32,
     valor: f64,
+    numero_boleto: &str,
+    data_vencimento: &str,
     status: &str,
 ) -> Result<i64, postgres::Error> {
     let row = client.query_one(
-        "INSERT INTO duplicatas (empresa_id, pedido_id, cadastro_id, numero_parcela, valor, status) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
-        &[&empresa_id, &pedido_id, &cadastro_id, &numero_parcela, &valor, &status],
+        "INSERT INTO duplicatas (empresa_id, pedido_id, cadastro_id, numero_parcela, valor, numero_boleto, data_vencimento, status) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+        &[&empresa_id, &pedido_id, &cadastro_id, &numero_parcela, &valor, &numero_boleto, &data_vencimento, &status],
     )?;
     Ok(row.get(0))
 }
 
-/// Insere uma ordem de serviço no PostgreSQL e retorna o ID gerado.
+/// Insere uma ordem de serviço no PostgreSQL (campos alinhados a `ORDENS_SERVICOS` do `SysSrv.sql`) e retorna o ID gerado.
 pub fn inserir_ordem_servico(
     client: &mut Client,
     empresa_id: i64,
     cadastro_id: i64,
     descricao_problema: &str,
+    data_inicio: &str,
+    data_fim: &str,
+    prazos: &str,
     status: &str,
 ) -> Result<i64, postgres::Error> {
     let row = client.query_one(
-        "INSERT INTO ordens_servico (empresa_id, cadastro_id, descricao_problema, status) VALUES ($1, $2, $3, $4) RETURNING id",
-        &[&empresa_id, &cadastro_id, &descricao_problema, &status],
+        "INSERT INTO ordens_servico (empresa_id, cadastro_id, descricao_problema, data_inicio, data_fim, prazos, status) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+        &[&empresa_id, &cadastro_id, &descricao_problema, &data_inicio, &data_fim, &prazos, &status],
     )?;
     Ok(row.get(0))
 }
@@ -379,6 +395,19 @@ pub fn atualizar_status_duplicata(
     Ok(())
 }
 
+/// Atualiza o status de uma ordem de serviço no PostgreSQL.
+pub fn atualizar_status_ordem_servico(
+    client: &mut Client,
+    os_id: i64,
+    status: &str,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "UPDATE ordens_servico SET status = $1 WHERE id = $2",
+        &[&status, &os_id],
+    )?;
+    Ok(())
+}
+
 /// Insere um produto no PostgreSQL (campos alinhados a `PRODUTOS` do `SysEstq.sql`).
 pub fn inserir_produto(
     client: &mut Client,
@@ -498,13 +527,13 @@ pub fn listar_pedidos(client: &mut Client) -> Result<Vec<PedidoComercial>, postg
 /// Lista duplicatas financeiras cadastradas no PostgreSQL.
 pub fn listar_duplicatas(client: &mut Client) -> Result<Vec<Duplicata>, postgres::Error> {
     let rows = client.query(
-        "SELECT id, empresa_id, pedido_id, cadastro_id, numero_parcela, valor, status FROM duplicatas ORDER BY id",
+        "SELECT id, empresa_id, pedido_id, cadastro_id, numero_parcela, valor, numero_boleto, data_vencimento, status FROM duplicatas ORDER BY id",
         &[],
     )?;
     Ok(rows
         .into_iter()
         .map(|r| {
-            let status_str: String = r.get(6);
+            let status_str: String = r.get(8);
             Duplicata {
                 id: r.get::<_, i64>(0) as u64,
                 empresa_id: r.get::<_, i64>(1) as u64,
@@ -512,7 +541,36 @@ pub fn listar_duplicatas(client: &mut Client) -> Result<Vec<Duplicata>, postgres
                 cadastro_id: r.get::<_, i64>(3) as u64,
                 numero_parcela: r.get::<_, i32>(4) as u32,
                 valor: r.get(5),
+                numero_boleto: r.get(6),
+                data_vencimento: r.get(7),
                 status: StatusDuplicata::from_str_db(&status_str),
+            }
+        })
+        .collect())
+}
+
+/// Lista ordens de serviço cadastradas no PostgreSQL.
+pub fn listar_ordens_servico(client: &mut Client) -> Result<Vec<OrdemServico>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, empresa_id, cadastro_id, descricao_problema, data_inicio, data_fim, prazos, status FROM ordens_servico ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let status_str: String = r.get(7);
+            let status = StatusOrdemServico::from_str_db(&status_str);
+            OrdemServico {
+                id: r.get::<_, i64>(0) as u64,
+                empresa_id: r.get::<_, i64>(1) as u64,
+                cadastro_id: r.get::<_, i64>(2) as u64,
+                descricao_problema: r.get(3),
+                data_inicio: r.get(4),
+                data_fim: r.get(5),
+                prazos: r.get(6),
+                status,
+                insumos: Vec::new(),
+                historico_status: vec![status],
             }
         })
         .collect())

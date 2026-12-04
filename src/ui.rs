@@ -8,11 +8,11 @@ use std::fs;
 use crate::auth::{AuthService, Role, Sessao};
 use crate::db::{
     atualizar_ativo_cadastro, atualizar_ativo_produto, atualizar_cadastro, atualizar_empresa,
-    atualizar_produto, atualizar_status_duplicata, atualizar_status_pedido, conectar_e_migrar,
-    inserir_almoxarifado, inserir_cadastro, inserir_duplicata, inserir_empresa,
-    inserir_ordem_servico, inserir_pedido, inserir_produto, listar_almoxarifados,
-    listar_cadastros, listar_duplicatas, listar_empresas, listar_pedidos, listar_produtos,
-    DbConfig,
+    atualizar_produto, atualizar_status_duplicata, atualizar_status_ordem_servico,
+    atualizar_status_pedido, conectar_e_migrar, inserir_almoxarifado, inserir_cadastro,
+    inserir_duplicata, inserir_empresa, inserir_ordem_servico, inserir_pedido, inserir_produto,
+    listar_almoxarifados, listar_cadastros, listar_duplicatas, listar_empresas,
+    listar_ordens_servico, listar_pedidos, listar_produtos, DbConfig,
 };
 use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
 use crate::syscad::{formatar_documento, limpar_documento, PapelCadastro, SysCadService};
@@ -154,13 +154,22 @@ pub struct ErpApp {
     ped_entr_parc: bool,
 
     // SysFin
+    fin_drawer_aberto: bool,
+    fin_filtro: String,
     fin_ped_id: String,
     fin_cad_id: String,
     fin_valor: String,
+    fin_num_bol: String,
+    fin_dta_venc: String,
 
     // SysSrv
+    os_drawer_aberto: bool,
+    os_filtro: String,
     os_cad_id: String,
     os_desc: String,
+    os_dta_ini: String,
+    os_dta_fim: String,
+    os_prazos: String,
 
     // SysCtb
     ctb_codigo: String,
@@ -187,7 +196,7 @@ impl Default for ErpApp {
             .ok()
             .and_then(|s| serde_json::from_str::<PersistenciaDados>(&s).ok());
 
-        let (mut syscad, mut sysestq, mut sysped, mut sysfin, syssrv, sysctb, systrans, syscrm, pdv) = match dados {
+        let (mut syscad, mut sysestq, mut sysped, mut sysfin, mut syssrv, sysctb, systrans, syscrm, pdv) = match dados {
             Some(d) => (d.syscad, d.sysestq, d.sysped, d.sysfin, d.syssrv, d.sysctb, d.systrans, d.syscrm, d.pdv),
             None => (
                 SysCadService::new(),
@@ -249,10 +258,20 @@ impl Default for ErpApp {
                     sysfin.duplicatas.insert(dup.id, dup);
                 }
             }
+            if let Ok(ordens) = listar_ordens_servico(client) {
+                for mut os in ordens {
+                    if let Some(local) = syssrv.ordens.get(&os.id) {
+                        os.insumos = local.insumos.clone();
+                        os.historico_status = local.historico_status.clone();
+                    }
+                    syssrv.ordens.insert(os.id, os);
+                }
+            }
             syscad.sincronizar_ids();
             sysestq.sincronizar_ids();
             sysped.sincronizar_ids();
             sysfin.sincronizar_ids();
+            syssrv.sincronizar_ids();
         }
 
         Self {
@@ -326,11 +345,20 @@ impl Default for ErpApp {
             ped_num_extr: String::new(),
             ped_prazos: "30".to_string(),
             ped_entr_parc: false,
+            fin_drawer_aberto: false,
+            fin_filtro: String::new(),
             fin_ped_id: "1".to_string(),
             fin_cad_id: "1".to_string(),
             fin_valor: "100.00".to_string(),
+            fin_num_bol: String::new(),
+            fin_dta_venc: String::new(),
+            os_drawer_aberto: false,
+            os_filtro: String::new(),
             os_cad_id: "1".to_string(),
             os_desc: String::new(),
+            os_dta_ini: String::new(),
+            os_dta_fim: String::new(),
+            os_prazos: String::new(),
             ctb_codigo: String::new(),
             ctb_desc: String::new(),
             trans_placa: String::new(),
@@ -969,6 +997,8 @@ impl eframe::App for ErpApp {
                                                     cad_id as i64,
                                                     1,
                                                     total,
+                                                    "",
+                                                    "",
                                                     "Aberta",
                                                 );
                                             }
@@ -991,123 +1021,173 @@ impl eframe::App for ErpApp {
                         });
                     }
                     Aba::SysFin => {
-                        ui.heading("SysFat + SysBcCx — Duplicatas e Lançamentos");
-                        ui.add_space(6.0);
-                        Self::card_frame().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Ped ID:");
-                                ui.add(egui::TextEdit::singleline(&mut self.fin_ped_id).desired_width(50.0));
-                                ui.label("Cad ID:");
-                                ui.add(egui::TextEdit::singleline(&mut self.fin_cad_id).desired_width(50.0));
-                                ui.label("Valor:");
-                                ui.add(egui::TextEdit::singleline(&mut self.fin_valor).desired_width(80.0));
-                                if ui.add(egui::Button::new("Emitir Duplicata").fill(ACCENT)).clicked() {
-                                    let pid = self.fin_ped_id.parse::<u64>().unwrap_or(1);
-                                    let cid = self.fin_cad_id.parse::<u64>().unwrap_or(1);
-                                    let val = self.fin_valor.parse::<f64>().unwrap_or(0.0);
-                                    match self.sysfin.emitir_duplicata(1, pid, cid, 1, val) {
-                                        Ok(d) => {
-                                            if let Some(client) = self.db_client.as_mut() {
-                                                let _ = inserir_duplicata(client, 1, pid as i64, cid as i64, 1, val, "Aberta");
-                                            }
-                                            self.mensagem_status = format!("Duplicata #{} emitida.", d.id);
-                                            self.salvar_dados();
-                                        }
-                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
-                                    }
+                        #[derive(Clone, Copy)]
+                        enum AcaoDup {
+                            Baixar,
+                            Cancelar,
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.heading("SysFat + SysBcCx — Duplicatas e Lançamentos");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(egui::Button::new("+ Nova Duplicata").fill(ACCENT)).clicked() {
+                                    self.fin_num_bol.clear();
+                                    self.fin_dta_venc.clear();
+                                    self.fin_drawer_aberto = true;
                                 }
                             });
                         });
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         Self::card_frame().show(ui, |ui| {
-                            let mut baixar_id: Option<u64> = None;
-                            egui::Grid::new("grid_sysfin").striped(true).num_columns(5).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Buscar:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.fin_filtro)
+                                        .hint_text("ID, pedido ou boleto...")
+                                        .desired_width(260.0),
+                                );
+                            });
+                            ui.separator();
+                            let filtro = self.fin_filtro.to_lowercase();
+                            let mut dups_ord: Vec<_> = self.sysfin.duplicatas.values().cloned().collect();
+                            dups_ord.sort_by_key(|d| d.id);
+                            let mut acao: Option<(u64, AcaoDup)> = None;
+                            egui::Grid::new("grid_sysfin").striped(true).num_columns(7).show(ui, |ui| {
                                 ui.strong("ID");
                                 ui.strong("Pedido");
+                                ui.strong("Boleto");
+                                ui.strong("Vencimento");
                                 ui.strong("Valor");
                                 ui.strong("Status");
-                                ui.strong("Ação");
+                                ui.strong("Ações");
                                 ui.end_row();
-                                for d in self.sysfin.duplicatas.values() {
+                                for d in dups_ord {
+                                    if !filtro.is_empty()
+                                        && !d.id.to_string().contains(&filtro)
+                                        && !d.pedido_id.to_string().contains(&filtro)
+                                        && !d.numero_boleto.to_lowercase().contains(&filtro)
+                                    {
+                                        continue;
+                                    }
                                     ui.label(format!("#{}", d.id));
                                     ui.label(format!("Ped #{}", d.pedido_id));
+                                    ui.label(&d.numero_boleto);
+                                    ui.label(&d.data_vencimento);
                                     ui.label(format!("R$ {:.2}", d.valor));
-                                    ui.label(format!("{:?}", d.status));
-                                    if ui.button("Baixar").clicked() {
-                                        baixar_id = Some(d.id);
-                                    }
+                                    ui.label(d.status.as_str());
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Baixar").clicked() {
+                                            acao = Some((d.id, AcaoDup::Baixar));
+                                        }
+                                        if ui.button("Cancelar").clicked() {
+                                            acao = Some((d.id, AcaoDup::Cancelar));
+                                        }
+                                    });
                                     ui.end_row();
                                 }
                             });
-                            if let Some(id) = baixar_id {
-                                match self.sysfin.baixar_duplicata(id, 1) {
-                                    Ok(_) => {
-                                        if let Some(client) = self.db_client.as_mut() {
-                                            let _ = atualizar_status_duplicata(client, id as i64, "Paga");
+                            if let Some((id, op_dup)) = acao {
+                                match op_dup {
+                                    AcaoDup::Baixar => match self.sysfin.baixar_duplicata(id, 1) {
+                                        Ok(_) => {
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let _ = atualizar_status_duplicata(client, id as i64, "Paga");
+                                            }
+                                            self.mensagem_status = format!("Duplicata #{} baixada.", id);
+                                            self.salvar_dados();
                                         }
-                                        self.mensagem_status = format!("Duplicata #{} baixada.", id);
-                                        self.salvar_dados();
-                                    }
-                                    Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                    },
+                                    AcaoDup::Cancelar => match self.sysfin.cancelar_duplicata(id) {
+                                        Ok(()) => {
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let _ = atualizar_status_duplicata(client, id as i64, "Cancelada");
+                                            }
+                                            self.mensagem_status = format!("Duplicata #{} cancelada.", id);
+                                            self.salvar_dados();
+                                        }
+                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                    },
                                 }
                             }
                         });
                     }
                     Aba::SysSrv => {
-                        ui.heading("SysSrv — Ordens de Serviço");
-                        ui.add_space(6.0);
-                        Self::card_frame().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Cad ID:");
-                                ui.add(egui::TextEdit::singleline(&mut self.os_cad_id).desired_width(50.0));
-                                ui.label("Descrição:");
-                                ui.text_edit_singleline(&mut self.os_desc);
-                                if ui.add(egui::Button::new("Abrir OS").fill(ACCENT)).clicked() {
-                                    let cid = self.os_cad_id.parse::<u64>().unwrap_or(1);
-                                    let os = self.syssrv.abrir_os(1, cid, &self.os_desc);
-                                    if let Some(client) = self.db_client.as_mut() {
-                                        let _ = inserir_ordem_servico(client, 1, cid as i64, &os.descricao_problema, "Aberta");
-                                    }
-                                    let _ = self.syssrv.adicionar_insumo(
-                                        os.id,
-                                        InsumoOS {
-                                            descricao: "Atendimento inicial".into(),
-                                            tipo: TipoInsumo::Servico,
-                                            quantidade: 1.0,
-                                            custo_unitario: 100.0,
-                                        },
-                                    );
-                                    self.mensagem_status = format!("OS #{} aberta.", os.id);
+                        ui.horizontal(|ui| {
+                            ui.heading("SysSrv — Ordens de Serviço");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(egui::Button::new("+ Nova OS").fill(ACCENT)).clicked() {
                                     self.os_desc.clear();
-                                    self.salvar_dados();
+                                    self.os_dta_ini.clear();
+                                    self.os_dta_fim.clear();
+                                    self.os_prazos.clear();
+                                    self.os_drawer_aberto = true;
                                 }
                             });
                         });
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         Self::card_frame().show(ui, |ui| {
-                            let mut concluir_id: Option<u64> = None;
-                            egui::Grid::new("grid_syssrv").striped(true).num_columns(5).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Buscar:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.os_filtro)
+                                        .hint_text("OS, cadastro ou descrição...")
+                                        .desired_width(260.0),
+                                );
+                            });
+                            ui.separator();
+                            let filtro = self.os_filtro.to_lowercase();
+                            let mut os_ord: Vec<_> = self.syssrv.ordens.values().cloned().collect();
+                            os_ord.sort_by_key(|o| o.id);
+                            let mut acao_os: Option<(u64, StatusOrdemServico)> = None;
+                            egui::Grid::new("grid_syssrv").striped(true).num_columns(7).show(ui, |ui| {
                                 ui.strong("OS");
+                                ui.strong("Cad");
                                 ui.strong("Descrição");
+                                ui.strong("Início");
                                 ui.strong("Status");
                                 ui.strong("Custo");
-                                ui.strong("Ação");
+                                ui.strong("Ações");
                                 ui.end_row();
-                                for os in self.syssrv.ordens.values() {
-                                    ui.label(format!("#{}", os.id));
-                                    ui.label(&os.descricao_problema);
-                                    ui.label(format!("{:?}", os.status));
-                                    ui.label(format!("R$ {:.2}", os.custo_total()));
-                                    if ui.button("Executar").clicked() {
-                                        concluir_id = Some(os.id);
+                                for os in os_ord {
+                                    if !filtro.is_empty()
+                                        && !os.id.to_string().contains(&filtro)
+                                        && !os.cadastro_id.to_string().contains(&filtro)
+                                        && !os.descricao_problema.to_lowercase().contains(&filtro)
+                                    {
+                                        continue;
                                     }
+                                    ui.label(format!("#{}", os.id));
+                                    ui.label(format!("#{}", os.cadastro_id));
+                                    ui.label(&os.descricao_problema);
+                                    ui.label(&os.data_inicio);
+                                    ui.label(os.status.as_str());
+                                    ui.label(format!("R$ {:.2}", os.custo_total()));
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Executar").clicked() {
+                                            acao_os = Some((os.id, StatusOrdemServico::EmExecucao));
+                                        }
+                                        if ui.button("Concluir").clicked() {
+                                            acao_os = Some((os.id, StatusOrdemServico::Concluida));
+                                        }
+                                        if ui.button("Cancelar").clicked() {
+                                            acao_os = Some((os.id, StatusOrdemServico::Cancelada));
+                                        }
+                                    });
                                     ui.end_row();
                                 }
                             });
-                            if let Some(id) = concluir_id {
-                                match self.syssrv.avancar_status(id, StatusOrdemServico::EmExecucao) {
+                            if let Some((id, novo_status)) = acao_os {
+                                match self.syssrv.avancar_status(id, novo_status) {
                                     Ok(()) => {
-                                        self.mensagem_status = format!("OS #{} em execução.", id);
+                                        if let Some(client) = self.db_client.as_mut() {
+                                            let _ = atualizar_status_ordem_servico(
+                                                client,
+                                                id as i64,
+                                                novo_status.as_str(),
+                                            );
+                                        }
+                                        self.mensagem_status = format!("OS #{} -> {}.", id, novo_status.as_str());
                                         self.salvar_dados();
                                     }
                                     Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
@@ -1315,13 +1395,17 @@ impl eframe::App for ErpApp {
         let drawer_aberto = (self.aba_ativa == Aba::SysCad
             && (self.emp_drawer_aberto || self.cad_drawer_aberto))
             || (self.aba_ativa == Aba::SysEstq && self.prod_drawer_aberto)
-            || (self.aba_ativa == Aba::SysPed && self.ped_drawer_aberto);
+            || (self.aba_ativa == Aba::SysPed && self.ped_drawer_aberto)
+            || (self.aba_ativa == Aba::SysFin && self.fin_drawer_aberto)
+            || (self.aba_ativa == Aba::SysSrv && self.os_drawer_aberto);
         if drawer_aberto {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.emp_drawer_aberto = false;
                 self.cad_drawer_aberto = false;
                 self.prod_drawer_aberto = false;
                 self.ped_drawer_aberto = false;
+                self.fin_drawer_aberto = false;
+                self.os_drawer_aberto = false;
                 self.emp_edit_id = None;
                 self.cad_edit_id = None;
                 self.prod_edit_id = None;
@@ -1339,6 +1423,8 @@ impl eframe::App for ErpApp {
                         self.cad_drawer_aberto = false;
                         self.prod_drawer_aberto = false;
                         self.ped_drawer_aberto = false;
+                        self.fin_drawer_aberto = false;
+                        self.os_drawer_aberto = false;
                         self.emp_edit_id = None;
                         self.cad_edit_id = None;
                         self.prod_edit_id = None;
@@ -1874,6 +1960,178 @@ impl eframe::App for ErpApp {
                                 }
                                 if ui.button("Fechar").clicked() {
                                     self.ped_drawer_aberto = false;
+                                }
+                            });
+                        });
+                });
+        }
+
+        // SlideOver direito para Nova Duplicata (Order::Foreground acima do backdrop)
+        if self.aba_ativa == Aba::SysFin && self.fin_drawer_aberto {
+            let screen = ctx.screen_rect();
+            let width = 360.0;
+            egui::Area::new(egui::Id::new("slideover_duplicata"))
+                .fixed_pos(egui::pos2(screen.max.x - width, screen.min.y))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(BG_PANEL)
+                        .inner_margin(egui::Margin::same(20.0))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 69)))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(width - 40.0, screen.height() - 40.0));
+                            ui.set_max_width(width - 40.0);
+                            ui.heading("Nova Duplicata");
+                            ui.separator();
+                            egui::ScrollArea::vertical().max_height(screen.height() - 120.0).show(ui, |ui| {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Pedido ID:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.fin_ped_id).desired_width(70.0));
+                                    ui.label("Cadastro ID:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.fin_cad_id).desired_width(70.0));
+                                });
+                                ui.label("Valor:");
+                                ui.add(egui::TextEdit::singleline(&mut self.fin_valor).desired_width(ui.available_width()));
+                                ui.label("Nº Boleto (NUM_BOL):");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.fin_num_bol)
+                                        .hint_text("Número bancário / boleto")
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.label("Data de Vencimento (DTA_VENC):");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.fin_dta_venc)
+                                        .hint_text("DD/MM/AAAA")
+                                        .desired_width(ui.available_width()),
+                                );
+                            });
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(egui::Button::new("Emitir").fill(ACCENT)).clicked() {
+                                    let pid = self.fin_ped_id.parse::<u64>().unwrap_or(1);
+                                    let cid = self.fin_cad_id.parse::<u64>().unwrap_or(1);
+                                    let val = self.fin_valor.parse::<f64>().unwrap_or(0.0);
+                                    match self.sysfin.emitir_duplicata(1, pid, cid, 1, val) {
+                                        Ok(d) => {
+                                            let bol = self.fin_num_bol.trim().to_string();
+                                            let venc = self.fin_dta_venc.trim().to_string();
+                                            if let Some(dup) = self.sysfin.duplicatas.get_mut(&d.id) {
+                                                dup.numero_boleto = bol.clone();
+                                                dup.data_vencimento = venc.clone();
+                                            }
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let _ = inserir_duplicata(
+                                                    client,
+                                                    1,
+                                                    pid as i64,
+                                                    cid as i64,
+                                                    1,
+                                                    val,
+                                                    &bol,
+                                                    &venc,
+                                                    "Aberta",
+                                                );
+                                            }
+                                            self.mensagem_status = format!("Duplicata #{} emitida.", d.id);
+                                            self.fin_drawer_aberto = false;
+                                            self.salvar_dados();
+                                        }
+                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                    }
+                                }
+                                if ui.button("Fechar").clicked() {
+                                    self.fin_drawer_aberto = false;
+                                }
+                            });
+                        });
+                });
+        }
+
+        // SlideOver direito para Nova Ordem de Serviço (Order::Foreground acima do backdrop)
+        if self.aba_ativa == Aba::SysSrv && self.os_drawer_aberto {
+            let screen = ctx.screen_rect();
+            let width = 360.0;
+            egui::Area::new(egui::Id::new("slideover_os"))
+                .fixed_pos(egui::pos2(screen.max.x - width, screen.min.y))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(BG_PANEL)
+                        .inner_margin(egui::Margin::same(20.0))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 69)))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(width - 40.0, screen.height() - 40.0));
+                            ui.set_max_width(width - 40.0);
+                            ui.heading("Nova Ordem de Serviço");
+                            ui.separator();
+                            egui::ScrollArea::vertical().max_height(screen.height() - 120.0).show(ui, |ui| {
+                                ui.add_space(6.0);
+                                ui.label("Cadastro ID:");
+                                ui.add(egui::TextEdit::singleline(&mut self.os_cad_id).desired_width(ui.available_width()));
+                                ui.label("Descrição do Problema (DSC_ORD):");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.os_desc)
+                                        .hint_text("Descreva o serviço/problema")
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label("Início:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.os_dta_ini).hint_text("DD/MM/AAAA").desired_width(100.0));
+                                    ui.label("Fim:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.os_dta_fim).hint_text("DD/MM/AAAA").desired_width(100.0));
+                                });
+                                ui.label("Prazos (LST_PRZ):");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.os_prazos)
+                                        .hint_text("Ex: 30 dias")
+                                        .desired_width(ui.available_width()),
+                                );
+                            });
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(egui::Button::new("Abrir OS").fill(ACCENT)).clicked() {
+                                    if self.os_desc.trim().is_empty() {
+                                        self.mensagem_status = "Preencha a Descrição da OS.".to_string();
+                                    } else {
+                                        let cid = self.os_cad_id.parse::<u64>().unwrap_or(1);
+                                        let os = self.syssrv.abrir_os(1, cid, self.os_desc.trim());
+                                        let ini = self.os_dta_ini.trim().to_string();
+                                        let fim = self.os_dta_fim.trim().to_string();
+                                        let prazos = self.os_prazos.trim().to_string();
+                                        if let Some(item) = self.syssrv.ordens.get_mut(&os.id) {
+                                            item.data_inicio = ini.clone();
+                                            item.data_fim = fim.clone();
+                                            item.prazos = prazos.clone();
+                                        }
+                                        let _ = self.syssrv.adicionar_insumo(
+                                            os.id,
+                                            InsumoOS {
+                                                descricao: "Atendimento inicial".into(),
+                                                tipo: TipoInsumo::Servico,
+                                                quantidade: 1.0,
+                                                custo_unitario: 100.0,
+                                            },
+                                        );
+                                        if let Some(client) = self.db_client.as_mut() {
+                                            let _ = inserir_ordem_servico(
+                                                client,
+                                                1,
+                                                cid as i64,
+                                                &os.descricao_problema,
+                                                &ini,
+                                                &fim,
+                                                &prazos,
+                                                "Aberta",
+                                            );
+                                        }
+                                        self.mensagem_status = format!("OS #{} aberta.", os.id);
+                                        self.os_drawer_aberto = false;
+                                        self.salvar_dados();
+                                    }
+                                }
+                                if ui.button("Fechar").clicked() {
+                                    self.os_drawer_aberto = false;
                                 }
                             });
                         });

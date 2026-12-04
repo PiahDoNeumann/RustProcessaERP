@@ -12,6 +12,14 @@ pub enum StatusDuplicata {
 }
 
 impl StatusDuplicata {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StatusDuplicata::Aberta => "Aberta",
+            StatusDuplicata::Paga => "Paga",
+            StatusDuplicata::Cancelada => "Cancelada",
+        }
+    }
+
     pub fn from_str_db(s: &str) -> Self {
         match s {
             "Paga" => StatusDuplicata::Paga,
@@ -42,6 +50,10 @@ pub struct Duplicata {
     pub cadastro_id: u64,
     pub numero_parcela: u32,
     pub valor: f64,
+    #[serde(default)]
+    pub numero_boleto: String, // NUM_BOL
+    #[serde(default)]
+    pub data_vencimento: String, // DTA_VENC
     pub status: StatusDuplicata,
 }
 
@@ -94,6 +106,9 @@ impl SysFinService {
         if valor <= 0.0 {
             return Err(SysFinError::ValorInvalido);
         }
+        if self.next_dup_id == 0 {
+            self.next_dup_id = 1;
+        }
         let id = self.next_dup_id;
         self.next_dup_id += 1;
         let dup = Duplicata {
@@ -103,10 +118,24 @@ impl SysFinService {
             cadastro_id,
             numero_parcela,
             valor,
+            numero_boleto: String::new(),
+            data_vencimento: String::new(),
             status: StatusDuplicata::Aberta,
         };
         self.duplicatas.insert(id, dup.clone());
         Ok(dup)
+    }
+
+    pub fn cancelar_duplicata(&mut self, duplicata_id: u64) -> Result<(), SysFinError> {
+        let dup = self
+            .duplicatas
+            .get_mut(&duplicata_id)
+            .ok_or(SysFinError::DuplicataNaoEncontrada)?;
+        if dup.status != StatusDuplicata::Aberta {
+            return Err(SysFinError::DuplicataJaLiquidada);
+        }
+        dup.status = StatusDuplicata::Cancelada;
+        Ok(())
     }
 
     /// Baixa uma duplicata aberta e gera o lançamento efetivo na conta.

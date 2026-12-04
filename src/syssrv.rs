@@ -13,6 +13,28 @@ pub enum StatusOrdemServico {
     Cancelada,
 }
 
+impl StatusOrdemServico {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StatusOrdemServico::Aberta => "Aberta",
+            StatusOrdemServico::EmExecucao => "EmExecucao",
+            StatusOrdemServico::Concluida => "Concluida",
+            StatusOrdemServico::Faturada => "Faturada",
+            StatusOrdemServico::Cancelada => "Cancelada",
+        }
+    }
+
+    pub fn from_str_db(s: &str) -> Self {
+        match s {
+            "EmExecucao" => StatusOrdemServico::EmExecucao,
+            "Concluida" => StatusOrdemServico::Concluida,
+            "Faturada" => StatusOrdemServico::Faturada,
+            "Cancelada" => StatusOrdemServico::Cancelada,
+            _ => StatusOrdemServico::Aberta,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TipoInsumo {
     Material,
@@ -42,6 +64,12 @@ pub struct OrdemServico {
     pub empresa_id: u64,
     pub cadastro_id: u64,
     pub descricao_problema: String,
+    #[serde(default)]
+    pub data_inicio: String, // DTA_INI
+    #[serde(default)]
+    pub data_fim: String, // DTA_FIN
+    #[serde(default)]
+    pub prazos: String, // LST_PRZ
     pub status: StatusOrdemServico,
     pub insumos: Vec<InsumoOS>,
     pub historico_status: Vec<StatusOrdemServico>,
@@ -79,6 +107,9 @@ impl SysSrvService {
         cadastro_id: u64,
         descricao_problema: &str,
     ) -> OrdemServico {
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
         let id = self.next_id;
         self.next_id += 1;
         let os = OrdemServico {
@@ -86,6 +117,9 @@ impl SysSrvService {
             empresa_id,
             cadastro_id,
             descricao_problema: descricao_problema.to_string(),
+            data_inicio: String::new(),
+            data_fim: String::new(),
+            prazos: String::new(),
             status: StatusOrdemServico::Aberta,
             insumos: Vec::new(),
             historico_status: vec![StatusOrdemServico::Aberta],
@@ -115,6 +149,12 @@ impl SysSrvService {
         os.status = novo;
         os.historico_status.push(novo);
         Ok(())
+    }
+
+    pub fn sincronizar_ids(&mut self) {
+        if let Some(&max_id) = self.ordens.keys().max() {
+            self.next_id = self.next_id.max(max_id + 1);
+        }
     }
 }
 
