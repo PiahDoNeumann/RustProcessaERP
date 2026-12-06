@@ -55,6 +55,9 @@ impl SysCtbService {
         codigo: &str,
         descricao: &str,
     ) -> ClassificacaoConta {
+        if self.next_conta_id == 0 {
+            self.next_conta_id = 1;
+        }
         let id = self.next_conta_id;
         self.next_conta_id += 1;
         let conta = ClassificacaoConta {
@@ -100,6 +103,9 @@ impl SysCtbService {
         {
             return Err(SysCtbError::CenarioBaseJaExiste);
         }
+        if self.next_cenario_id == 0 {
+            self.next_cenario_id = 1;
+        }
         let id = self.next_cenario_id;
         self.next_cenario_id += 1;
         let cenario = CenarioFinanceiro {
@@ -110,6 +116,15 @@ impl SysCtbService {
         };
         self.cenarios.insert(id, cenario.clone());
         Ok(cenario)
+    }
+
+    pub fn sincronizar_ids(&mut self) {
+        if let Some(&max_conta) = self.contas.keys().max() {
+            self.next_conta_id = self.next_conta_id.max(max_conta + 1);
+        }
+        if let Some(&max_cen) = self.cenarios.keys().max() {
+            self.next_cenario_id = self.next_cenario_id.max(max_cen + 1);
+        }
     }
 }
 

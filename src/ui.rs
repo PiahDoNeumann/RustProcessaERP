@@ -8,11 +8,14 @@ use std::fs;
 use crate::auth::{AuthService, Role, Sessao};
 use crate::db::{
     atualizar_ativo_cadastro, atualizar_ativo_produto, atualizar_cadastro, atualizar_empresa,
-    atualizar_produto, atualizar_status_duplicata, atualizar_status_ordem_servico,
-    atualizar_status_pedido, conectar_e_migrar, inserir_almoxarifado, inserir_cadastro,
-    inserir_duplicata, inserir_empresa, inserir_ordem_servico, inserir_pedido, inserir_produto,
-    listar_almoxarifados, listar_cadastros, listar_duplicatas, listar_empresas,
-    listar_ordens_servico, listar_pedidos, listar_produtos, DbConfig,
+    atualizar_produto, atualizar_saldo_conta, atualizar_status_duplicata,
+    atualizar_status_manifesto, atualizar_status_ordem_servico, atualizar_status_pedido,
+    conectar_e_migrar, inserir_almoxarifado, inserir_cadastro, inserir_cenario_financeiro,
+    inserir_conta_classificacao, inserir_duplicata, inserir_empresa, inserir_manifesto,
+    inserir_ordem_servico, inserir_pedido, inserir_produto, listar_almoxarifados,
+    listar_cadastros, listar_cenarios_financeiros, listar_contas_classificacao,
+    listar_duplicatas, listar_empresas, listar_manifestos, listar_ordens_servico, listar_pedidos,
+    listar_produtos, DbConfig,
 };
 use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
 use crate::syscad::{formatar_documento, limpar_documento, PapelCadastro, SysCadService};
@@ -22,7 +25,7 @@ use crate::sysestq::{SysEstqService, TipoMovimentacaoEstoque, TipoOperacaoEstoqu
 use crate::sysfin::SysFinService;
 use crate::sysped::{ItemPedidoComercial, ParcelaPedido, SysPedService, TipoPedido};
 use crate::syssrv::{InsumoOS, StatusOrdemServico, SysSrvService, TipoInsumo};
-use crate::systrans::{SysTransService, TipoManifesto};
+use crate::systrans::{ConhecimentoTransporte, StatusManifesto, SysTransService, TipoManifesto};
 use crate::updater::{check_for_updates, github_latest_release_url, UpdateStatus, CURRENT_VERSION};
 
 const ACCENT: Color32 = Color32::from_rgb(0, 168, 132);
@@ -172,11 +175,21 @@ pub struct ErpApp {
     os_prazos: String,
 
     // SysCtb
+    sysctb_subaba: usize, // 0 = Contas, 1 = Cenários
+    ctb_drawer_aberto: bool,
+    ctb_filtro: String,
+    ctb_pai_id: String,
     ctb_codigo: String,
     ctb_desc: String,
+    ctb_cenario_nome: String,
+    ctb_cenario_base: bool,
 
     // SysTrans
+    trans_drawer_aberto: bool,
+    trans_filtro: String,
+    trans_tipo: TipoManifesto,
     trans_placa: String,
+    trans_motorista: String,
 
     // SysCrm
     crm_titulo: String,
@@ -196,7 +209,7 @@ impl Default for ErpApp {
             .ok()
             .and_then(|s| serde_json::from_str::<PersistenciaDados>(&s).ok());
 
-        let (mut syscad, mut sysestq, mut sysped, mut sysfin, mut syssrv, sysctb, systrans, syscrm, pdv) = match dados {
+        let (mut syscad, mut sysestq, mut sysped, mut sysfin, mut syssrv, mut sysctb, mut systrans, syscrm, pdv) = match dados {
             Some(d) => (d.syscad, d.sysestq, d.sysped, d.sysfin, d.syssrv, d.sysctb, d.systrans, d.syscrm, d.pdv),
             None => (
                 SysCadService::new(),
@@ -267,11 +280,31 @@ impl Default for ErpApp {
                     syssrv.ordens.insert(os.id, os);
                 }
             }
+            if let Ok(contas) = listar_contas_classificacao(client) {
+                for c in contas {
+                    sysctb.contas.insert(c.id, c);
+                }
+            }
+            if let Ok(cenarios) = listar_cenarios_financeiros(client) {
+                for cen in cenarios {
+                    sysctb.cenarios.insert(cen.id, cen);
+                }
+            }
+            if let Ok(manifestos) = listar_manifestos(client) {
+                for mut m in manifestos {
+                    if let Some(local) = systrans.manifestos.get(&m.id) {
+                        m.conhecimentos = local.conhecimentos.clone();
+                    }
+                    systrans.manifestos.insert(m.id, m);
+                }
+            }
             syscad.sincronizar_ids();
             sysestq.sincronizar_ids();
             sysped.sincronizar_ids();
             sysfin.sincronizar_ids();
             syssrv.sincronizar_ids();
+            sysctb.sincronizar_ids();
+            systrans.sincronizar_ids();
         }
 
         Self {
@@ -359,9 +392,19 @@ impl Default for ErpApp {
             os_dta_ini: String::new(),
             os_dta_fim: String::new(),
             os_prazos: String::new(),
+            sysctb_subaba: 0,
+            ctb_drawer_aberto: false,
+            ctb_filtro: String::new(),
+            ctb_pai_id: String::new(),
             ctb_codigo: String::new(),
             ctb_desc: String::new(),
+            ctb_cenario_nome: String::new(),
+            ctb_cenario_base: false,
+            trans_drawer_aberto: false,
+            trans_filtro: String::new(),
+            trans_tipo: TipoManifesto::Rodoviario,
             trans_placa: String::new(),
+            trans_motorista: String::new(),
             crm_titulo: String::new(),
             crm_valor: "1000.00".to_string(),
             pdv_desc: String::new(),
@@ -1196,70 +1239,238 @@ impl eframe::App for ErpApp {
                         });
                     }
                     Aba::SysCtb => {
-                        ui.heading("SysCtb — Classificação e Saldos");
-                        ui.add_space(6.0);
-                        Self::card_frame().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Código:");
-                                ui.add(egui::TextEdit::singleline(&mut self.ctb_codigo).desired_width(80.0));
-                                ui.label("Descrição:");
-                                ui.text_edit_singleline(&mut self.ctb_desc);
-                                if ui.add(egui::Button::new("Criar Conta").fill(ACCENT)).clicked() {
-                                    let c = self.sysctb.criar_conta(1, None, &self.ctb_codigo, &self.ctb_desc);
-                                    self.mensagem_status = format!("Conta #{} criada.", c.id);
+                        ui.horizontal(|ui| {
+                            ui.heading("SysCtb — Classificação e Cenários");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let lbl = if self.sysctb_subaba == 0 { "+ Nova Conta" } else { "+ Novo Cenário" };
+                                if ui.add(egui::Button::new(lbl).fill(ACCENT)).clicked() {
+                                    self.ctb_pai_id.clear();
                                     self.ctb_codigo.clear();
                                     self.ctb_desc.clear();
-                                    self.salvar_dados();
+                                    self.ctb_cenario_nome.clear();
+                                    self.ctb_cenario_base = false;
+                                    self.ctb_drawer_aberto = true;
                                 }
                             });
                         });
-                        ui.add_space(10.0);
-                        Self::card_frame().show(ui, |ui| {
-                            egui::Grid::new("grid_sysctb").striped(true).num_columns(4).show(ui, |ui| {
-                                ui.strong("ID");
-                                ui.strong("Código");
-                                ui.strong("Descrição");
-                                ui.strong("Saldo");
-                                ui.end_row();
-                                for c in self.sysctb.contas.values() {
-                                    ui.label(format!("#{}", c.id));
-                                    ui.label(&c.codigo);
-                                    ui.label(&c.descricao);
-                                    ui.label(format!("R$ {:.2}", c.saldo));
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.sysctb_subaba, 0, "Contas");
+                            ui.selectable_value(&mut self.sysctb_subaba, 1, "Cenários");
+                        });
+                        ui.add_space(8.0);
+
+                        if self.sysctb_subaba == 0 {
+                            Self::card_frame().show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Buscar:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.ctb_filtro)
+                                            .hint_text("Código ou descrição...")
+                                            .desired_width(260.0),
+                                    );
+                                });
+                                ui.separator();
+                                let filtro = self.ctb_filtro.to_lowercase();
+                                let mut contas_ord: Vec<_> = self.sysctb.contas.values().cloned().collect();
+                                contas_ord.sort_by_key(|c| c.id);
+                                let mut lancar_id: Option<u64> = None;
+                                egui::Grid::new("grid_sysctb").striped(true).num_columns(6).show(ui, |ui| {
+                                    ui.strong("ID");
+                                    ui.strong("Pai");
+                                    ui.strong("Código");
+                                    ui.strong("Descrição");
+                                    ui.strong("Saldo");
+                                    ui.strong("Ação");
                                     ui.end_row();
+                                    for c in contas_ord {
+                                        if !filtro.is_empty()
+                                            && !c.codigo.to_lowercase().contains(&filtro)
+                                            && !c.descricao.to_lowercase().contains(&filtro)
+                                        {
+                                            continue;
+                                        }
+                                        ui.label(format!("#{}", c.id));
+                                        ui.label(c.pai_id.map(|p| format!("#{}", p)).unwrap_or_else(|| "-".into()));
+                                        ui.label(&c.codigo);
+                                        ui.label(&c.descricao);
+                                        ui.label(format!("R$ {:.2}", c.saldo));
+                                        if ui.button("+ R$100").clicked() {
+                                            lancar_id = Some(c.id);
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                                if let Some(id) = lancar_id {
+                                    match self.sysctb.propagar_saldo(id, 100.0) {
+                                        Ok(()) => {
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let mut atual = Some(id);
+                                                while let Some(cid) = atual {
+                                                    if let Some(conta) = self.sysctb.contas.get(&cid) {
+                                                        let _ = atualizar_saldo_conta(client, cid as i64, conta.saldo);
+                                                        atual = conta.pai_id;
+                                                    } else {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            self.mensagem_status = format!("Saldo propagado a partir da conta #{}.", id);
+                                            self.salvar_dados();
+                                        }
+                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                    }
                                 }
                             });
-                        });
+                        } else {
+                            Self::card_frame().show(ui, |ui| {
+                                let mut cen_ord: Vec<_> = self.sysctb.cenarios.values().cloned().collect();
+                                cen_ord.sort_by_key(|c| c.id);
+                                egui::Grid::new("grid_cenarios").striped(true).num_columns(3).show(ui, |ui| {
+                                    ui.strong("ID");
+                                    ui.strong("Nome");
+                                    ui.strong("Tipo");
+                                    ui.end_row();
+                                    for cen in cen_ord {
+                                        ui.label(format!("#{}", cen.id));
+                                        ui.label(&cen.nome);
+                                        ui.label(if cen.base { "Base" } else { "Alternativo" });
+                                        ui.end_row();
+                                    }
+                                });
+                            });
+                        }
                     }
                     Aba::SysTrans => {
-                        ui.heading("SysTrans — Manifestos de Transporte");
-                        ui.add_space(6.0);
-                        Self::card_frame().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Placa:");
-                                ui.text_edit_singleline(&mut self.trans_placa);
-                                if ui.add(egui::Button::new("Criar Manifesto").fill(ACCENT)).clicked() {
-                                    let m = self.systrans.criar_manifesto(1, TipoManifesto::Rodoviario, &self.trans_placa);
-                                    self.mensagem_status = format!("Manifesto #{} criado.", m.id);
+                        #[derive(Clone, Copy)]
+                        enum AcaoManifesto {
+                            AddConhecimento,
+                            Despachar,
+                            Entregar,
+                            Cancelar,
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.heading("SysTrans — Manifestos de Transporte");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(egui::Button::new("+ Novo Manifesto").fill(ACCENT)).clicked() {
                                     self.trans_placa.clear();
-                                    self.salvar_dados();
+                                    self.trans_motorista.clear();
+                                    self.trans_tipo = TipoManifesto::Rodoviario;
+                                    self.trans_drawer_aberto = true;
                                 }
                             });
                         });
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         Self::card_frame().show(ui, |ui| {
-                            egui::Grid::new("grid_systrans").striped(true).num_columns(3).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Buscar:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.trans_filtro)
+                                        .hint_text("ID, placa ou motorista...")
+                                        .desired_width(260.0),
+                                );
+                            });
+                            ui.separator();
+                            let filtro = self.trans_filtro.to_lowercase();
+                            let mut man_ord: Vec<_> = self.systrans.manifestos.values().cloned().collect();
+                            man_ord.sort_by_key(|m| m.id);
+                            let mut acao: Option<(u64, AcaoManifesto)> = None;
+                            egui::Grid::new("grid_systrans").striped(true).num_columns(6).show(ui, |ui| {
                                 ui.strong("ID");
+                                ui.strong("Tipo");
                                 ui.strong("Placa");
+                                ui.strong("Motorista");
                                 ui.strong("Status");
+                                ui.strong("Ações");
                                 ui.end_row();
-                                for m in self.systrans.manifestos.values() {
+                                for m in man_ord {
+                                    if !filtro.is_empty()
+                                        && !m.id.to_string().contains(&filtro)
+                                        && !m.placa_veiculo.to_lowercase().contains(&filtro)
+                                        && !m.motorista.to_lowercase().contains(&filtro)
+                                    {
+                                        continue;
+                                    }
                                     ui.label(format!("#{}", m.id));
+                                    ui.label(m.tipo.as_str());
                                     ui.label(&m.placa_veiculo);
-                                    ui.label(format!("{:?}", m.status));
+                                    ui.label(&m.motorista);
+                                    ui.label(format!("{} ({})", m.status.as_str(), m.conhecimentos.len()));
+                                    ui.horizontal(|ui| {
+                                        if ui.button("+ CTe").clicked() {
+                                            acao = Some((m.id, AcaoManifesto::AddConhecimento));
+                                        }
+                                        if ui.button("Despachar").clicked() {
+                                            acao = Some((m.id, AcaoManifesto::Despachar));
+                                        }
+                                        if ui.button("Entregar").clicked() {
+                                            acao = Some((m.id, AcaoManifesto::Entregar));
+                                        }
+                                        if ui.button("Cancelar").clicked() {
+                                            acao = Some((m.id, AcaoManifesto::Cancelar));
+                                        }
+                                    });
                                     ui.end_row();
                                 }
                             });
+                            if let Some((id, op_m)) = acao {
+                                match op_m {
+                                    AcaoManifesto::AddConhecimento => {
+                                        let num = self
+                                            .systrans
+                                            .manifestos
+                                            .get(&id)
+                                            .map(|m| m.conhecimentos.len() as u64 + 1)
+                                            .unwrap_or(1);
+                                        match self.systrans.adicionar_conhecimento(
+                                            id,
+                                            ConhecimentoTransporte {
+                                                numero: num,
+                                                pedido_id: 1,
+                                                destinatario_id: 1,
+                                                valor_frete: 100.0,
+                                                peso_kg: 10.0,
+                                            },
+                                        ) {
+                                            Ok(()) => {
+                                                self.mensagem_status = format!("CTe #{} adicionado ao manifesto #{}.", num, id);
+                                                self.salvar_dados();
+                                            }
+                                            Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                        }
+                                    }
+                                    AcaoManifesto::Despachar => match self.systrans.despachar(id) {
+                                        Ok(()) => {
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let _ = atualizar_status_manifesto(client, id as i64, StatusManifesto::EmTransito.as_str());
+                                            }
+                                            self.mensagem_status = format!("Manifesto #{} despachado.", id);
+                                            self.salvar_dados();
+                                        }
+                                        Err(e) => self.mensagem_status = format!("Erro ao despachar: {:?}", e),
+                                    },
+                                    AcaoManifesto::Entregar => match self.systrans.marcar_entregue(id) {
+                                        Ok(()) => {
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let _ = atualizar_status_manifesto(client, id as i64, StatusManifesto::Entregue.as_str());
+                                            }
+                                            self.mensagem_status = format!("Manifesto #{} entregue.", id);
+                                            self.salvar_dados();
+                                        }
+                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                    },
+                                    AcaoManifesto::Cancelar => match self.systrans.cancelar(id) {
+                                        Ok(()) => {
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let _ = atualizar_status_manifesto(client, id as i64, StatusManifesto::Cancelado.as_str());
+                                            }
+                                            self.mensagem_status = format!("Manifesto #{} cancelado.", id);
+                                            self.salvar_dados();
+                                        }
+                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                    },
+                                }
+                            }
                         });
                     }
                     Aba::SysCrm => {
@@ -1397,7 +1608,9 @@ impl eframe::App for ErpApp {
             || (self.aba_ativa == Aba::SysEstq && self.prod_drawer_aberto)
             || (self.aba_ativa == Aba::SysPed && self.ped_drawer_aberto)
             || (self.aba_ativa == Aba::SysFin && self.fin_drawer_aberto)
-            || (self.aba_ativa == Aba::SysSrv && self.os_drawer_aberto);
+            || (self.aba_ativa == Aba::SysSrv && self.os_drawer_aberto)
+            || (self.aba_ativa == Aba::SysCtb && self.ctb_drawer_aberto)
+            || (self.aba_ativa == Aba::SysTrans && self.trans_drawer_aberto);
         if drawer_aberto {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.emp_drawer_aberto = false;
@@ -1406,6 +1619,8 @@ impl eframe::App for ErpApp {
                 self.ped_drawer_aberto = false;
                 self.fin_drawer_aberto = false;
                 self.os_drawer_aberto = false;
+                self.ctb_drawer_aberto = false;
+                self.trans_drawer_aberto = false;
                 self.emp_edit_id = None;
                 self.cad_edit_id = None;
                 self.prod_edit_id = None;
@@ -1425,6 +1640,8 @@ impl eframe::App for ErpApp {
                         self.ped_drawer_aberto = false;
                         self.fin_drawer_aberto = false;
                         self.os_drawer_aberto = false;
+                        self.ctb_drawer_aberto = false;
+                        self.trans_drawer_aberto = false;
                         self.emp_edit_id = None;
                         self.cad_edit_id = None;
                         self.prod_edit_id = None;
@@ -2132,6 +2349,152 @@ impl eframe::App for ErpApp {
                                 }
                                 if ui.button("Fechar").clicked() {
                                     self.os_drawer_aberto = false;
+                                }
+                            });
+                        });
+                });
+        }
+
+        // SlideOver direito para SysCtb (Conta ou Cenário)
+        if self.aba_ativa == Aba::SysCtb && self.ctb_drawer_aberto {
+            let screen = ctx.screen_rect();
+            let width = 360.0;
+            egui::Area::new(egui::Id::new("slideover_ctb"))
+                .fixed_pos(egui::pos2(screen.max.x - width, screen.min.y))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(BG_PANEL)
+                        .inner_margin(egui::Margin::same(20.0))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 69)))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(width - 40.0, screen.height() - 40.0));
+                            ui.set_max_width(width - 40.0);
+                            if self.sysctb_subaba == 0 {
+                                ui.heading("Nova Conta de Classificação");
+                                ui.separator();
+                                ui.add_space(8.0);
+                                ui.label("Conta Pai ID (opcional):");
+                                ui.add(egui::TextEdit::singleline(&mut self.ctb_pai_id).hint_text("Vazio para raiz").desired_width(ui.available_width()));
+                                ui.label("Código:");
+                                ui.add(egui::TextEdit::singleline(&mut self.ctb_codigo).hint_text("Ex: 1.1").desired_width(ui.available_width()));
+                                ui.label("Descrição:");
+                                ui.add(egui::TextEdit::singleline(&mut self.ctb_desc).hint_text("Nome da conta").desired_width(ui.available_width()));
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    if ui.add(egui::Button::new("Salvar").fill(ACCENT)).clicked() {
+                                        if self.ctb_codigo.trim().is_empty() || self.ctb_desc.trim().is_empty() {
+                                            self.mensagem_status = "Preencha Código e Descrição.".to_string();
+                                        } else {
+                                            let pai_id = self.ctb_pai_id.trim().parse::<u64>().ok();
+                                            let c = self.sysctb.criar_conta(1, pai_id, self.ctb_codigo.trim(), self.ctb_desc.trim());
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let _ = inserir_conta_classificacao(client, 1, pai_id.map(|v| v as i64), &c.codigo, &c.descricao);
+                                            }
+                                            self.mensagem_status = format!("Conta #{} criada.", c.id);
+                                            self.ctb_drawer_aberto = false;
+                                            self.salvar_dados();
+                                        }
+                                    }
+                                    if ui.button("Fechar").clicked() {
+                                        self.ctb_drawer_aberto = false;
+                                    }
+                                });
+                            } else {
+                                ui.heading("Novo Cenário Financeiro");
+                                ui.separator();
+                                ui.add_space(8.0);
+                                ui.label("Nome do Cenário:");
+                                ui.add(egui::TextEdit::singleline(&mut self.ctb_cenario_nome).hint_text("Ex: Orçamento 2026").desired_width(ui.available_width()));
+                                ui.add_space(6.0);
+                                ui.checkbox(&mut self.ctb_cenario_base, "Cenário Base (único por empresa)");
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    if ui.add(egui::Button::new("Salvar").fill(ACCENT)).clicked() {
+                                        if self.ctb_cenario_nome.trim().is_empty() {
+                                            self.mensagem_status = "Preencha o Nome do Cenário.".to_string();
+                                        } else {
+                                            match self.sysctb.criar_cenario(1, self.ctb_cenario_nome.trim(), self.ctb_cenario_base) {
+                                                Ok(cen) => {
+                                                    if let Some(client) = self.db_client.as_mut() {
+                                                        let _ = inserir_cenario_financeiro(client, 1, &cen.nome, cen.base);
+                                                    }
+                                                    self.mensagem_status = format!("Cenário #{} criado.", cen.id);
+                                                    self.ctb_drawer_aberto = false;
+                                                    self.salvar_dados();
+                                                }
+                                                Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                            }
+                                        }
+                                    }
+                                    if ui.button("Fechar").clicked() {
+                                        self.ctb_drawer_aberto = false;
+                                    }
+                                });
+                            }
+                        });
+                });
+        }
+
+        // SlideOver direito para SysTrans (Novo Manifesto)
+        if self.aba_ativa == Aba::SysTrans && self.trans_drawer_aberto {
+            let screen = ctx.screen_rect();
+            let width = 360.0;
+            egui::Area::new(egui::Id::new("slideover_trans"))
+                .fixed_pos(egui::pos2(screen.max.x - width, screen.min.y))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(BG_PANEL)
+                        .inner_margin(egui::Margin::same(20.0))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 69)))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(width - 40.0, screen.height() - 40.0));
+                            ui.set_max_width(width - 40.0);
+                            ui.heading("Novo Manifesto");
+                            ui.separator();
+                            ui.add_space(8.0);
+                            ui.label("Tipo de Manifesto:");
+                            egui::ComboBox::from_id_salt("trans_tipo_cb")
+                                .selected_text(self.trans_tipo.as_str())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.trans_tipo, TipoManifesto::Rodoviario, "Rodoviario");
+                                    ui.selectable_value(&mut self.trans_tipo, TipoManifesto::Aereo, "Aereo");
+                                    ui.selectable_value(&mut self.trans_tipo, TipoManifesto::Fluvial, "Fluvial");
+                                    ui.selectable_value(&mut self.trans_tipo, TipoManifesto::Proprio, "Proprio");
+                                });
+                            ui.label("Placa do Veículo:");
+                            ui.add(egui::TextEdit::singleline(&mut self.trans_placa).hint_text("ABC-1234").desired_width(ui.available_width()));
+                            ui.label("Motorista:");
+                            ui.add(egui::TextEdit::singleline(&mut self.trans_motorista).hint_text("Nome do motorista").desired_width(ui.available_width()));
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(egui::Button::new("Salvar").fill(ACCENT)).clicked() {
+                                    if self.trans_placa.trim().is_empty() {
+                                        self.mensagem_status = "Preencha a Placa do Veículo.".to_string();
+                                    } else {
+                                        let m = self.systrans.criar_manifesto(1, self.trans_tipo, self.trans_placa.trim());
+                                        let motorista = self.trans_motorista.trim().to_string();
+                                        if let Some(man) = self.systrans.manifestos.get_mut(&m.id) {
+                                            man.motorista = motorista.clone();
+                                        }
+                                        if let Some(client) = self.db_client.as_mut() {
+                                            let _ = inserir_manifesto(
+                                                client,
+                                                1,
+                                                m.tipo.as_str(),
+                                                &m.placa_veiculo,
+                                                &motorista,
+                                                m.status.as_str(),
+                                            );
+                                        }
+                                        self.mensagem_status = format!("Manifesto #{} criado.", m.id);
+                                        self.trans_drawer_aberto = false;
+                                        self.salvar_dados();
+                                    }
+                                }
+                                if ui.button("Fechar").clicked() {
+                                    self.trans_drawer_aberto = false;
                                 }
                             });
                         });

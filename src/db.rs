@@ -1,10 +1,12 @@
 //! Camada de persistência PostgreSQL para o RustProcessaERP.
 
 use crate::syscad::{CadastroUnificado, Empresa, PapelCadastro};
+use crate::sysctb::{CenarioFinanceiro, ClassificacaoConta};
 use crate::sysestq::{Almoxarifado, ProdutoEstq};
 use crate::sysfin::{Duplicata, StatusDuplicata};
 use crate::sysped::{PedidoComercial, StatusPedido, TipoPedido};
 use crate::syssrv::{OrdemServico, StatusOrdemServico};
+use crate::systrans::{Manifesto, StatusManifesto, TipoManifesto};
 use postgres::{Client, NoTls};
 use std::collections::HashSet;
 use std::env;
@@ -123,6 +125,31 @@ CREATE TABLE IF NOT EXISTS ordens_servico (
 ALTER TABLE ordens_servico ADD COLUMN IF NOT EXISTS data_inicio TEXT NOT NULL DEFAULT '';
 ALTER TABLE ordens_servico ADD COLUMN IF NOT EXISTS data_fim TEXT NOT NULL DEFAULT '';
 ALTER TABLE ordens_servico ADD COLUMN IF NOT EXISTS prazos TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS contas_classificacao (
+    id BIGSERIAL PRIMARY KEY,
+    empresa_id BIGINT NOT NULL REFERENCES empresas(id),
+    pai_id BIGINT,
+    codigo TEXT NOT NULL,
+    descricao TEXT NOT NULL,
+    saldo DOUBLE PRECISION NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS cenarios_financeiros (
+    id BIGSERIAL PRIMARY KEY,
+    empresa_id BIGINT NOT NULL REFERENCES empresas(id),
+    nome TEXT NOT NULL,
+    base BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+CREATE TABLE IF NOT EXISTS manifestos (
+    id BIGSERIAL PRIMARY KEY,
+    empresa_id BIGINT NOT NULL REFERENCES empresas(id),
+    tipo TEXT NOT NULL,
+    placa_veiculo TEXT NOT NULL,
+    motorista TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL
+);
 "#;
 
 /// Configuração de conexão PostgreSQL via `DATABASE_URL`.
@@ -571,6 +598,137 @@ pub fn listar_ordens_servico(client: &mut Client) -> Result<Vec<OrdemServico>, p
                 status,
                 insumos: Vec::new(),
                 historico_status: vec![status],
+            }
+        })
+        .collect())
+}
+
+/// Insere uma conta de classificação contábil no PostgreSQL e retorna o ID gerado.
+pub fn inserir_conta_classificacao(
+    client: &mut Client,
+    empresa_id: i64,
+    pai_id: Option<i64>,
+    codigo: &str,
+    descricao: &str,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO contas_classificacao (empresa_id, pai_id, codigo, descricao) VALUES ($1, $2, $3, $4) RETURNING id",
+        &[&empresa_id, &pai_id, &codigo, &descricao],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Atualiza o saldo de uma conta de classificação no PostgreSQL.
+pub fn atualizar_saldo_conta(
+    client: &mut Client,
+    conta_id: i64,
+    saldo: f64,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "UPDATE contas_classificacao SET saldo = $1 WHERE id = $2",
+        &[&saldo, &conta_id],
+    )?;
+    Ok(())
+}
+
+/// Lista contas de classificação cadastradas no PostgreSQL.
+pub fn listar_contas_classificacao(client: &mut Client) -> Result<Vec<ClassificacaoConta>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, empresa_id, pai_id, codigo, descricao, saldo FROM contas_classificacao ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| ClassificacaoConta {
+            id: r.get::<_, i64>(0) as u64,
+            empresa_id: r.get::<_, i64>(1) as u64,
+            pai_id: r.get::<_, Option<i64>>(2).map(|v| v as u64),
+            codigo: r.get(3),
+            descricao: r.get(4),
+            saldo: r.get(5),
+        })
+        .collect())
+}
+
+/// Insere um cenário financeiro no PostgreSQL e retorna o ID gerado.
+pub fn inserir_cenario_financeiro(
+    client: &mut Client,
+    empresa_id: i64,
+    nome: &str,
+    base: bool,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO cenarios_financeiros (empresa_id, nome, base) VALUES ($1, $2, $3) RETURNING id",
+        &[&empresa_id, &nome, &base],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Lista cenários financeiros cadastrados no PostgreSQL.
+pub fn listar_cenarios_financeiros(client: &mut Client) -> Result<Vec<CenarioFinanceiro>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, empresa_id, nome, base FROM cenarios_financeiros ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| CenarioFinanceiro {
+            id: r.get::<_, i64>(0) as u64,
+            empresa_id: r.get::<_, i64>(1) as u64,
+            nome: r.get(2),
+            base: r.get(3),
+        })
+        .collect())
+}
+
+/// Insere um manifesto de transporte no PostgreSQL e retorna o ID gerado.
+pub fn inserir_manifesto(
+    client: &mut Client,
+    empresa_id: i64,
+    tipo: &str,
+    placa_veiculo: &str,
+    motorista: &str,
+    status: &str,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO manifestos (empresa_id, tipo, placa_veiculo, motorista, status) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        &[&empresa_id, &tipo, &placa_veiculo, &motorista, &status],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Atualiza o status de um manifesto no PostgreSQL.
+pub fn atualizar_status_manifesto(
+    client: &mut Client,
+    manifesto_id: i64,
+    status: &str,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "UPDATE manifestos SET status = $1 WHERE id = $2",
+        &[&status, &manifesto_id],
+    )?;
+    Ok(())
+}
+
+/// Lista manifestos de transporte cadastrados no PostgreSQL.
+pub fn listar_manifestos(client: &mut Client) -> Result<Vec<Manifesto>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, empresa_id, tipo, placa_veiculo, motorista, status FROM manifestos ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let tipo_str: String = r.get(2);
+            let status_str: String = r.get(5);
+            Manifesto {
+                id: r.get::<_, i64>(0) as u64,
+                empresa_id: r.get::<_, i64>(1) as u64,
+                tipo: TipoManifesto::from_str_db(&tipo_str),
+                placa_veiculo: r.get(3),
+                motorista: r.get(4),
+                status: StatusManifesto::from_str_db(&status_str),
+                conhecimentos: Vec::new(),
             }
         })
         .collect())
