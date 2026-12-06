@@ -42,6 +42,43 @@ const BG_PANEL: Color32 = Color32::from_rgb(32, 44, 51);
 const TEXT_MUTED: Color32 = Color32::from_rgb(134, 150, 160);
 const DATA_FILE: &str = "erp_data.json";
 
+fn reatribuir_id_mapa<T>(
+    mapa: &mut std::collections::HashMap<u64, T>,
+    old_id: u64,
+    new_id: u64,
+    set_id: impl FnOnce(&mut T, u64),
+) -> u64 {
+    if old_id != new_id {
+        if let Some(mut item) = mapa.remove(&old_id) {
+            set_id(&mut item, new_id);
+            mapa.insert(new_id, item);
+        }
+    }
+    new_id
+}
+
+fn reatribuir_id_vec<T>(
+    lista: &mut [T],
+    old_id: u64,
+    new_id: u64,
+    get_id: impl Fn(&T) -> u64,
+    set_id: impl FnOnce(&mut T, u64),
+) -> u64 {
+    if old_id != new_id {
+        if let Some(item) = lista.iter_mut().rev().find(|x| get_id(x) == old_id) {
+            set_id(item, new_id);
+        }
+    }
+    new_id
+}
+
+fn aplicar_aviso_db(base_msg: String, db_err: Option<String>) -> String {
+    match db_err {
+        Some(err) => format!("{} (aviso PostgreSQL: {})", base_msg, err),
+        None => base_msg,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Aba {
     SysCad,
@@ -1151,10 +1188,26 @@ impl eframe::App for ErpApp {
                                     ui.text_edit_singleline(&mut self.almox_nome);
                                     if ui.add(egui::Button::new("Criar").fill(ACCENT)).clicked() {
                                         let a = self.sysestq.criar_almoxarifado(1, &self.almox_nome);
+                                        let mut id_final = a.id;
+                                        let mut db_err = None;
                                         if let Some(client) = self.db_client.as_mut() {
-                                            let _ = inserir_almoxarifado(client, 1, &a.nome);
+                                            match inserir_almoxarifado(client, 1, &a.nome) {
+                                                Ok(db_id) => {
+                                                    id_final = reatribuir_id_mapa(
+                                                        &mut self.sysestq.almoxarifados,
+                                                        a.id,
+                                                        db_id as u64,
+                                                        |item, nid| item.id = nid,
+                                                    );
+                                                    self.sysestq.sincronizar_ids();
+                                                }
+                                                Err(e) => db_err = Some(e.to_string()),
+                                            }
                                         }
-                                        self.mensagem_status = format!("Almoxarifado #{} criado.", a.id);
+                                        self.mensagem_status = aplicar_aviso_db(
+                                            format!("Almoxarifado #{} criado.", id_final),
+                                            db_err,
+                                        );
                                         self.almox_nome.clear();
                                         self.salvar_dados();
                                     }
@@ -1287,6 +1340,7 @@ impl eframe::App for ErpApp {
                             });
                             if let Some((id, op_ped)) = acao {
                                 let op = self.sessao.as_ref().map(|s| s.login.as_str()).unwrap_or("admin");
+                                let mut db_err_fat = None;
                                 let (res, novo_status) = match op_ped {
                                     AcaoPedido::Liberar => (self.sysped.liberar_pedido(id, op), "Liberado"),
                                     AcaoPedido::Faturar => {
@@ -1307,19 +1361,31 @@ impl eframe::App for ErpApp {
                                         );
                                         if r.is_ok() {
                                             // Regra do Delphi: faturamento gera duplicata automaticamente no SysFin
-                                            let _ = self.sysfin.emitir_duplicata(1, id, cad_id, 1, total);
-                                            if let Some(client) = self.db_client.as_mut() {
-                                                let _ = inserir_duplicata(
-                                                    client,
-                                                    1,
-                                                    id as i64,
-                                                    cad_id as i64,
-                                                    1,
-                                                    total,
-                                                    "",
-                                                    "",
-                                                    "Aberta",
-                                                );
+                                            if let Ok(dup) = self.sysfin.emitir_duplicata(1, id, cad_id, 1, total) {
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    match inserir_duplicata(
+                                                        client,
+                                                        1,
+                                                        id as i64,
+                                                        cad_id as i64,
+                                                        1,
+                                                        total,
+                                                        "",
+                                                        "",
+                                                        "Aberta",
+                                                    ) {
+                                                        Ok(db_id) => {
+                                                            reatribuir_id_mapa(
+                                                                &mut self.sysfin.duplicatas,
+                                                                dup.id,
+                                                                db_id as u64,
+                                                                |item, nid| item.id = nid,
+                                                            );
+                                                            self.sysfin.sincronizar_ids();
+                                                        }
+                                                        Err(e) => db_err_fat = Some(e.to_string()),
+                                                    }
+                                                }
                                             }
                                         }
                                         (r, "Faturado")
@@ -1328,10 +1394,16 @@ impl eframe::App for ErpApp {
                                 };
                                 match res {
                                     Ok(()) => {
+                                        let mut db_err = db_err_fat;
                                         if let Some(client) = self.db_client.as_mut() {
-                                            let _ = atualizar_status_pedido(client, id as i64, novo_status);
+                                            if let Err(e) = atualizar_status_pedido(client, id as i64, novo_status) {
+                                                db_err = Some(e.to_string());
+                                            }
                                         }
-                                        self.mensagem_status = format!("Pedido #{} -> {}.", id, novo_status);
+                                        self.mensagem_status = aplicar_aviso_db(
+                                            format!("Pedido #{} -> {}.", id, novo_status),
+                                            db_err,
+                                        );
                                         self.salvar_dados();
                                     }
                                     Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
@@ -1835,11 +1907,27 @@ impl eframe::App for ErpApp {
                                 if ui.button("Abrir Caixa").clicked() {
                                     let op = self.sessao.as_ref().map(|s| s.login.as_str()).unwrap_or("admin");
                                     let c = self.pdv.abrir_caixa(op, 100.0);
-                                    self.pdv_caixa_id = c.id.to_string();
+                                    let mut id_final = c.id;
+                                    let mut db_err = None;
                                     if let Some(client) = self.db_client.as_mut() {
-                                        let _ = inserir_caixa_pdv(client, op, c.saldo_inicial);
+                                        match inserir_caixa_pdv(client, op, c.saldo_inicial) {
+                                            Ok(db_id) => {
+                                                id_final = reatribuir_id_mapa(
+                                                    &mut self.pdv.caixas,
+                                                    c.id,
+                                                    db_id as u64,
+                                                    |item, nid| item.id = nid,
+                                                );
+                                                self.pdv.sincronizar_ids();
+                                            }
+                                            Err(e) => db_err = Some(e.to_string()),
+                                        }
                                     }
-                                    self.mensagem_status = format!("Caixa #{} aberto.", c.id);
+                                    self.pdv_caixa_id = id_final.to_string();
+                                    self.mensagem_status = aplicar_aviso_db(
+                                        format!("Caixa #{} aberto.", id_final),
+                                        db_err,
+                                    );
                                     self.salvar_dados();
                                 }
                             });
@@ -2355,8 +2443,10 @@ impl eframe::App for ErpApp {
                                                     emp.cep = self.emp_cep.trim().to_string();
                                                     emp.telefone_comercial = self.emp_fone.trim().to_string();
                                                 }
+                                                let mut id_final = e.id;
+                                                let mut db_err = None;
                                                 if let Some(client) = self.db_client.as_mut() {
-                                                    let _ = inserir_empresa(
+                                                    match inserir_empresa(
                                                         client,
                                                         &e.razao_social,
                                                         self.emp_fantasia.trim(),
@@ -2369,9 +2459,23 @@ impl eframe::App for ErpApp {
                                                         self.emp_cep.trim(),
                                                         self.emp_fone.trim(),
                                                         0,
-                                                    );
+                                                    ) {
+                                                        Ok(db_id) => {
+                                                            id_final = reatribuir_id_mapa(
+                                                                &mut self.syscad.empresas,
+                                                                e.id,
+                                                                db_id as u64,
+                                                                |item, nid| item.id = nid,
+                                                            );
+                                                            self.syscad.sincronizar_ids();
+                                                        }
+                                                        Err(err) => db_err = Some(err.to_string()),
+                                                    }
                                                 }
-                                                self.mensagem_status = format!("Empresa #{} criada.", e.id);
+                                                self.mensagem_status = aplicar_aviso_db(
+                                                    format!("Empresa #{} criada.", id_final),
+                                                    db_err,
+                                                );
                                                 self.emp_drawer_aberto = false;
                                                 self.salvar_dados();
                                             }
@@ -2506,8 +2610,10 @@ impl eframe::App for ErpApp {
                                                     cad.cep = self.cad_cep.trim().to_string();
                                                     cad.area_atuacao = self.cad_area.trim().to_string();
                                                 }
+                                                let mut id_final = c.id;
+                                                let mut db_err = None;
                                                 if let Some(client) = self.db_client.as_mut() {
-                                                    let _ = inserir_cadastro(
+                                                    match inserir_cadastro(
                                                         client,
                                                         eid as i64,
                                                         tcad,
@@ -2520,9 +2626,23 @@ impl eframe::App for ErpApp {
                                                         self.cad_cmp.trim(),
                                                         self.cad_cep.trim(),
                                                         self.cad_area.trim(),
-                                                    );
+                                                    ) {
+                                                        Ok(db_id) => {
+                                                            id_final = reatribuir_id_mapa(
+                                                                &mut self.syscad.cadastros,
+                                                                c.id,
+                                                                db_id as u64,
+                                                                |item, nid| item.id = nid,
+                                                            );
+                                                            self.syscad.sincronizar_ids();
+                                                        }
+                                                        Err(e) => db_err = Some(e.to_string()),
+                                                    }
                                                 }
-                                                self.mensagem_status = format!("Cadastro #{} criado.", c.id);
+                                                self.mensagem_status = aplicar_aviso_db(
+                                                    format!("Cadastro #{} criado.", id_final),
+                                                    db_err,
+                                                );
                                                 self.cad_drawer_aberto = false;
                                                 self.salvar_dados();
                                             }
@@ -2641,11 +2761,16 @@ impl eframe::App for ErpApp {
                                             nova_senha,
                                         ) {
                                             Ok(u) => {
+                                                let mut db_err = None;
                                                 if let Some(client) = self.db_client.as_mut() {
-                                                    let _ = inserir_operador(client, &u);
+                                                    if let Err(e) = inserir_operador(client, &u) {
+                                                        db_err = Some(e.to_string());
+                                                    }
                                                 }
-                                                self.mensagem_status =
-                                                    format!("Operador '{}' atualizado.", u.login);
+                                                self.mensagem_status = aplicar_aviso_db(
+                                                    format!("Operador '{}' atualizado.", u.login),
+                                                    db_err,
+                                                );
                                                 self.op_edit_login = None;
                                                 self.op_drawer_aberto = false;
                                                 self.salvar_dados();
@@ -2664,11 +2789,16 @@ impl eframe::App for ErpApp {
                                             lim_desc,
                                         ) {
                                             Ok(u) => {
+                                                let mut db_err = None;
                                                 if let Some(client) = self.db_client.as_mut() {
-                                                    let _ = inserir_operador(client, &u);
+                                                    if let Err(e) = inserir_operador(client, &u) {
+                                                        db_err = Some(e.to_string());
+                                                    }
                                                 }
-                                                self.mensagem_status =
-                                                    format!("Operador '{}' criado.", u.login);
+                                                self.mensagem_status = aplicar_aviso_db(
+                                                    format!("Operador '{}' criado.", u.login),
+                                                    db_err,
+                                                );
                                                 self.op_drawer_aberto = false;
                                                 self.salvar_dados();
                                             }
@@ -2795,8 +2925,10 @@ impl eframe::App for ErpApp {
                                             self.prod_neg,
                                             fator,
                                         );
+                                        let mut id_final = prod.id;
+                                        let mut db_err = None;
                                         if let Some(client) = self.db_client.as_mut() {
-                                            let _ = inserir_produto(
+                                            match inserir_produto(
                                                 client,
                                                 &prod.referencia,
                                                 &prod.descricao,
@@ -2804,9 +2936,23 @@ impl eframe::App for ErpApp {
                                                 &prod.unidade,
                                                 prod.permite_negativo,
                                                 prod.fator_conversao,
-                                            );
+                                            ) {
+                                                Ok(db_id) => {
+                                                    id_final = reatribuir_id_mapa(
+                                                        &mut self.sysestq.produtos,
+                                                        prod.id,
+                                                        db_id as u64,
+                                                        |item, nid| item.id = nid,
+                                                    );
+                                                    self.sysestq.sincronizar_ids();
+                                                }
+                                                Err(e) => db_err = Some(e.to_string()),
+                                            }
                                         }
-                                        self.mensagem_status = format!("Produto #{} criado.", prod.id);
+                                        self.mensagem_status = aplicar_aviso_db(
+                                            format!("Produto #{} criado.", id_final),
+                                            db_err,
+                                        );
                                         self.prod_drawer_aberto = false;
                                         self.salvar_dados();
                                     }
@@ -2910,8 +3056,10 @@ impl eframe::App for ErpApp {
                                                 ped.prazos = prazos.clone();
                                                 ped.entrega_parcial = self.ped_entr_parc;
                                             }
+                                            let mut id_final = p.id;
+                                            let mut db_err = None;
                                             if let Some(client) = self.db_client.as_mut() {
-                                                let _ = inserir_pedido(
+                                                match inserir_pedido(
                                                     client,
                                                     1,
                                                     cid as i64,
@@ -2921,9 +3069,23 @@ impl eframe::App for ErpApp {
                                                     &num_extr,
                                                     &prazos,
                                                     self.ped_entr_parc,
-                                                );
+                                                ) {
+                                                    Ok(db_id) => {
+                                                        id_final = reatribuir_id_mapa(
+                                                            &mut self.sysped.pedidos,
+                                                            p.id,
+                                                            db_id as u64,
+                                                            |item, nid| item.id = nid,
+                                                        );
+                                                        self.sysped.sincronizar_ids();
+                                                    }
+                                                    Err(e) => db_err = Some(e.to_string()),
+                                                }
                                             }
-                                            self.mensagem_status = format!("Pedido #{} criado.", p.id);
+                                            self.mensagem_status = aplicar_aviso_db(
+                                                format!("Pedido #{} criado.", id_final),
+                                                db_err,
+                                            );
                                             self.ped_drawer_aberto = false;
                                             self.salvar_dados();
                                         }
@@ -2992,8 +3154,10 @@ impl eframe::App for ErpApp {
                                                 dup.numero_boleto = bol.clone();
                                                 dup.data_vencimento = venc.clone();
                                             }
+                                            let mut id_final = d.id;
+                                            let mut db_err = None;
                                             if let Some(client) = self.db_client.as_mut() {
-                                                let _ = inserir_duplicata(
+                                                match inserir_duplicata(
                                                     client,
                                                     1,
                                                     pid as i64,
@@ -3003,9 +3167,23 @@ impl eframe::App for ErpApp {
                                                     &bol,
                                                     &venc,
                                                     "Aberta",
-                                                );
+                                                ) {
+                                                    Ok(db_id) => {
+                                                        id_final = reatribuir_id_mapa(
+                                                            &mut self.sysfin.duplicatas,
+                                                            d.id,
+                                                            db_id as u64,
+                                                            |item, nid| item.id = nid,
+                                                        );
+                                                        self.sysfin.sincronizar_ids();
+                                                    }
+                                                    Err(e) => db_err = Some(e.to_string()),
+                                                }
                                             }
-                                            self.mensagem_status = format!("Duplicata #{} emitida.", d.id);
+                                            self.mensagem_status = aplicar_aviso_db(
+                                                format!("Duplicata #{} emitida.", id_final),
+                                                db_err,
+                                            );
                                             self.fin_drawer_aberto = false;
                                             self.salvar_dados();
                                         }
@@ -3085,8 +3263,10 @@ impl eframe::App for ErpApp {
                                                 custo_unitario: 100.0,
                                             },
                                         );
+                                        let mut id_final = os.id;
+                                        let mut db_err = None;
                                         if let Some(client) = self.db_client.as_mut() {
-                                            let _ = inserir_ordem_servico(
+                                            match inserir_ordem_servico(
                                                 client,
                                                 1,
                                                 cid as i64,
@@ -3095,9 +3275,23 @@ impl eframe::App for ErpApp {
                                                 &fim,
                                                 &prazos,
                                                 "Aberta",
-                                            );
+                                            ) {
+                                                Ok(db_id) => {
+                                                    id_final = reatribuir_id_mapa(
+                                                        &mut self.syssrv.ordens,
+                                                        os.id,
+                                                        db_id as u64,
+                                                        |item, nid| item.id = nid,
+                                                    );
+                                                    self.syssrv.sincronizar_ids();
+                                                }
+                                                Err(e) => db_err = Some(e.to_string()),
+                                            }
                                         }
-                                        self.mensagem_status = format!("OS #{} aberta.", os.id);
+                                        self.mensagem_status = aplicar_aviso_db(
+                                            format!("OS #{} aberta.", id_final),
+                                            db_err,
+                                        );
                                         self.os_drawer_aberto = false;
                                         self.salvar_dados();
                                     }
@@ -3143,10 +3337,26 @@ impl eframe::App for ErpApp {
                                         } else {
                                             let pai_id = self.ctb_pai_id.trim().parse::<u64>().ok();
                                             let c = self.sysctb.criar_conta(1, pai_id, self.ctb_codigo.trim(), self.ctb_desc.trim());
+                                            let mut id_final = c.id;
+                                            let mut db_err = None;
                                             if let Some(client) = self.db_client.as_mut() {
-                                                let _ = inserir_conta_classificacao(client, 1, pai_id.map(|v| v as i64), &c.codigo, &c.descricao);
+                                                match inserir_conta_classificacao(client, 1, pai_id.map(|v| v as i64), &c.codigo, &c.descricao) {
+                                                    Ok(db_id) => {
+                                                        id_final = reatribuir_id_mapa(
+                                                            &mut self.sysctb.contas,
+                                                            c.id,
+                                                            db_id as u64,
+                                                            |item, nid| item.id = nid,
+                                                        );
+                                                        self.sysctb.sincronizar_ids();
+                                                    }
+                                                    Err(e) => db_err = Some(e.to_string()),
+                                                }
                                             }
-                                            self.mensagem_status = format!("Conta #{} criada.", c.id);
+                                            self.mensagem_status = aplicar_aviso_db(
+                                                format!("Conta #{} criada.", id_final),
+                                                db_err,
+                                            );
                                             self.ctb_drawer_aberto = false;
                                             self.salvar_dados();
                                         }
@@ -3171,10 +3381,26 @@ impl eframe::App for ErpApp {
                                         } else {
                                             match self.sysctb.criar_cenario(1, self.ctb_cenario_nome.trim(), self.ctb_cenario_base) {
                                                 Ok(cen) => {
+                                                    let mut id_final = cen.id;
+                                                    let mut db_err = None;
                                                     if let Some(client) = self.db_client.as_mut() {
-                                                        let _ = inserir_cenario_financeiro(client, 1, &cen.nome, cen.base);
+                                                        match inserir_cenario_financeiro(client, 1, &cen.nome, cen.base) {
+                                                            Ok(db_id) => {
+                                                                id_final = reatribuir_id_mapa(
+                                                                    &mut self.sysctb.cenarios,
+                                                                    cen.id,
+                                                                    db_id as u64,
+                                                                    |item, nid| item.id = nid,
+                                                                );
+                                                                self.sysctb.sincronizar_ids();
+                                                            }
+                                                            Err(e) => db_err = Some(e.to_string()),
+                                                        }
                                                     }
-                                                    self.mensagem_status = format!("Cenário #{} criado.", cen.id);
+                                                    self.mensagem_status = aplicar_aviso_db(
+                                                        format!("Cenário #{} criado.", id_final),
+                                                        db_err,
+                                                    );
                                                     self.ctb_drawer_aberto = false;
                                                     self.salvar_dados();
                                                 }
@@ -3233,17 +3459,33 @@ impl eframe::App for ErpApp {
                                         if let Some(man) = self.systrans.manifestos.get_mut(&m.id) {
                                             man.motorista = motorista.clone();
                                         }
+                                        let mut id_final = m.id;
+                                        let mut db_err = None;
                                         if let Some(client) = self.db_client.as_mut() {
-                                            let _ = inserir_manifesto(
+                                            match inserir_manifesto(
                                                 client,
                                                 1,
                                                 m.tipo.as_str(),
                                                 &m.placa_veiculo,
                                                 &motorista,
                                                 m.status.as_str(),
-                                            );
+                                            ) {
+                                                Ok(db_id) => {
+                                                    id_final = reatribuir_id_mapa(
+                                                        &mut self.systrans.manifestos,
+                                                        m.id,
+                                                        db_id as u64,
+                                                        |item, nid| item.id = nid,
+                                                    );
+                                                    self.systrans.sincronizar_ids();
+                                                }
+                                                Err(e) => db_err = Some(e.to_string()),
+                                            }
                                         }
-                                        self.mensagem_status = format!("Manifesto #{} criado.", m.id);
+                                        self.mensagem_status = aplicar_aviso_db(
+                                            format!("Manifesto #{} criado.", id_final),
+                                            db_err,
+                                        );
                                         self.trans_drawer_aberto = false;
                                         self.salvar_dados();
                                     }
@@ -3290,17 +3532,33 @@ impl eframe::App for ErpApp {
                                         let val = self.crm_valor.parse::<f64>().unwrap_or(-1.0);
                                         match self.syscrm.criar_oportunidade(1, cid, self.crm_titulo.trim(), val) {
                                             Ok(op) => {
+                                                let mut id_final = op.id;
+                                                let mut db_err = None;
                                                 if let Some(client) = self.db_client.as_mut() {
-                                                    let _ = inserir_oportunidade_crm(
+                                                    match inserir_oportunidade_crm(
                                                         client,
                                                         1,
                                                         cid as i64,
                                                         &op.titulo,
                                                         op.valor_estimado,
                                                         op.estagio.as_str(),
-                                                    );
+                                                    ) {
+                                                        Ok(db_id) => {
+                                                            id_final = reatribuir_id_mapa(
+                                                                &mut self.syscrm.oportunidades,
+                                                                op.id,
+                                                                db_id as u64,
+                                                                |item, nid| item.id = nid,
+                                                            );
+                                                            self.syscrm.sincronizar_ids();
+                                                        }
+                                                        Err(e) => db_err = Some(e.to_string()),
+                                                    }
                                                 }
-                                                self.mensagem_status = format!("Oportunidade #{} criada.", op.id);
+                                                self.mensagem_status = aplicar_aviso_db(
+                                                    format!("Oportunidade #{} criada.", id_final),
+                                                    db_err,
+                                                );
                                                 self.crm_drawer_aberto = false;
                                                 self.salvar_dados();
                                             }
@@ -3377,18 +3635,37 @@ impl eframe::App for ErpApp {
                                         Ok(v) => {
                                             let total_caixa = self.pdv.caixas.get(&caixa_id).map(|c| c.total_vendas).unwrap_or(v.total);
                                             let aberto = self.pdv.caixas.get(&caixa_id).map(|c| c.aberto).unwrap_or(true);
+                                            let mut id_final = v.id;
+                                            let mut db_err = None;
                                             if let Some(client) = self.db_client.as_mut() {
-                                                let _ = inserir_venda_pdv(
+                                                match inserir_venda_pdv(
                                                     client,
                                                     caixa_id as i64,
                                                     v.forma_pagamento.as_str(),
                                                     v.total,
                                                     v.valor_pago,
                                                     v.troco,
-                                                );
-                                                let _ = atualizar_caixa_pdv(client, caixa_id as i64, total_caixa, aberto);
+                                                ) {
+                                                    Ok(db_id) => {
+                                                        id_final = reatribuir_id_vec(
+                                                            &mut self.pdv.vendas,
+                                                            v.id,
+                                                            db_id as u64,
+                                                            |item| item.id,
+                                                            |item, nid| item.id = nid,
+                                                        );
+                                                        self.pdv.sincronizar_ids();
+                                                    }
+                                                    Err(e) => db_err = Some(e.to_string()),
+                                                }
+                                                if let Err(e) = atualizar_caixa_pdv(client, caixa_id as i64, total_caixa, aberto) {
+                                                    db_err.get_or_insert_with(|| e.to_string());
+                                                }
                                             }
-                                            self.mensagem_status = format!("Venda #{} concluída (Troco: R$ {:.2}).", v.id, v.troco);
+                                            self.mensagem_status = aplicar_aviso_db(
+                                                format!("Venda #{} concluída (Troco: R$ {:.2}).", id_final, v.troco),
+                                                db_err,
+                                            );
                                             self.pdv_drawer_aberto = false;
                                             self.salvar_dados();
                                         }
@@ -3492,10 +3769,26 @@ impl eframe::App for ErpApp {
                                                     self.ext_acab_cor.trim(),
                                                     self.ext_acab_mat.trim(),
                                                 );
+                                                let mut id_final = a.id;
+                                                let mut db_err = None;
                                                 if let Some(client) = self.db_client.as_mut() {
-                                                    let _ = inserir_acabamento(client, &a.descricao, &a.cor, &a.material);
+                                                    match inserir_acabamento(client, &a.descricao, &a.cor, &a.material) {
+                                                        Ok(db_id) => {
+                                                            id_final = reatribuir_id_mapa(
+                                                                &mut self.sysext.acabamentos,
+                                                                a.id,
+                                                                db_id as u64,
+                                                                |item, nid| item.id = nid,
+                                                            );
+                                                            self.sysext.sincronizar_ids();
+                                                        }
+                                                        Err(e) => db_err = Some(e.to_string()),
+                                                    }
                                                 }
-                                                self.mensagem_status = format!("Acabamento #{} criado.", a.id);
+                                                self.mensagem_status = aplicar_aviso_db(
+                                                    format!("Acabamento #{} criado.", id_final),
+                                                    db_err,
+                                                );
                                                 self.ext_drawer_aberto = false;
                                                 self.salvar_dados();
                                             }
@@ -3509,10 +3802,27 @@ impl eframe::App for ErpApp {
                                                     self.ext_ocor_pista.trim(),
                                                     self.ext_ocor_desc.trim(),
                                                 );
+                                                let mut id_final = o.id;
+                                                let mut db_err = None;
                                                 if let Some(client) = self.db_client.as_mut() {
-                                                    let _ = inserir_ocorrencia_rodoviaria(client, &o.praca, &o.pista, &o.descricao);
+                                                    match inserir_ocorrencia_rodoviaria(client, &o.praca, &o.pista, &o.descricao) {
+                                                        Ok(db_id) => {
+                                                            id_final = reatribuir_id_vec(
+                                                                &mut self.sysext.ocorrencias,
+                                                                o.id,
+                                                                db_id as u64,
+                                                                |item| item.id,
+                                                                |item, nid| item.id = nid,
+                                                            );
+                                                            self.sysext.sincronizar_ids();
+                                                        }
+                                                        Err(e) => db_err = Some(e.to_string()),
+                                                    }
                                                 }
-                                                self.mensagem_status = format!("Ocorrência #{} registrada.", o.id);
+                                                self.mensagem_status = aplicar_aviso_db(
+                                                    format!("Ocorrência #{} registrada.", id_final),
+                                                    db_err,
+                                                );
                                                 self.ext_drawer_aberto = false;
                                                 self.salvar_dados();
                                             }
@@ -3526,10 +3836,26 @@ impl eframe::App for ErpApp {
                                                 self.mensagem_status = "Informe quantidade > 0 e valor unitário >= 0.".to_string();
                                             } else {
                                                 let c = self.sysext.criar_cotacao(forn_id, prod_id, qtd, vlr);
+                                                let mut id_final = c.id;
+                                                let mut db_err = None;
                                                 if let Some(client) = self.db_client.as_mut() {
-                                                    let _ = inserir_cotacao_compra(client, forn_id as i64, prod_id as i64, qtd, vlr, c.aprovada);
+                                                    match inserir_cotacao_compra(client, forn_id as i64, prod_id as i64, qtd, vlr, c.aprovada) {
+                                                        Ok(db_id) => {
+                                                            id_final = reatribuir_id_mapa(
+                                                                &mut self.sysext.cotacoes,
+                                                                c.id,
+                                                                db_id as u64,
+                                                                |item, nid| item.id = nid,
+                                                            );
+                                                            self.sysext.sincronizar_ids();
+                                                        }
+                                                        Err(e) => db_err = Some(e.to_string()),
+                                                    }
                                                 }
-                                                self.mensagem_status = format!("Cotação #{} criada.", c.id);
+                                                self.mensagem_status = aplicar_aviso_db(
+                                                    format!("Cotação #{} criada.", id_final),
+                                                    db_err,
+                                                );
                                                 self.ext_drawer_aberto = false;
                                                 self.salvar_dados();
                                             }
@@ -3541,10 +3867,26 @@ impl eframe::App for ErpApp {
                                                 self.mensagem_status = "Informe quantidade planejada > 0.".to_string();
                                             } else {
                                                 let op = self.sysext.criar_ordem_producao(prod_id, qtd);
+                                                let mut id_final = op.id;
+                                                let mut db_err = None;
                                                 if let Some(client) = self.db_client.as_mut() {
-                                                    let _ = inserir_ordem_producao(client, prod_id as i64, qtd, op.concluida);
+                                                    match inserir_ordem_producao(client, prod_id as i64, qtd, op.concluida) {
+                                                        Ok(db_id) => {
+                                                            id_final = reatribuir_id_mapa(
+                                                                &mut self.sysext.ordens_producao,
+                                                                op.id,
+                                                                db_id as u64,
+                                                                |item, nid| item.id = nid,
+                                                            );
+                                                            self.sysext.sincronizar_ids();
+                                                        }
+                                                        Err(e) => db_err = Some(e.to_string()),
+                                                    }
                                                 }
-                                                self.mensagem_status = format!("Ordem de Produção #{} criada.", op.id);
+                                                self.mensagem_status = aplicar_aviso_db(
+                                                    format!("Ordem de Produção #{} criada.", id_final),
+                                                    db_err,
+                                                );
                                                 self.ext_drawer_aberto = false;
                                                 self.salvar_dados();
                                             }
@@ -3554,10 +3896,16 @@ impl eframe::App for ErpApp {
                                             let peca_id = self.ext_tec_peca_id.trim().parse::<u64>().unwrap_or(2).max(1);
                                             let qtd = self.ext_tec_qtd.trim().replace(',', ".").parse::<f64>().unwrap_or(0.0);
                                             if self.sysext.adicionar_peca_ficha(pai_id, peca_id, qtd) {
+                                                let mut db_err = None;
                                                 if let Some(client) = self.db_client.as_mut() {
-                                                    let _ = inserir_item_ficha_tecnica(client, pai_id as i64, peca_id as i64, qtd);
+                                                    if let Err(e) = inserir_item_ficha_tecnica(client, pai_id as i64, peca_id as i64, qtd) {
+                                                        db_err = Some(e.to_string());
+                                                    }
                                                 }
-                                                self.mensagem_status = format!("Peça #{} adicionada ao produto #{}.", peca_id, pai_id);
+                                                self.mensagem_status = aplicar_aviso_db(
+                                                    format!("Peça #{} adicionada ao produto #{}.", peca_id, pai_id),
+                                                    db_err,
+                                                );
                                                 self.ext_drawer_aberto = false;
                                                 self.salvar_dados();
                                             } else {
@@ -3569,10 +3917,26 @@ impl eframe::App for ErpApp {
                                                 self.mensagem_status = "Preencha o Nome do evento.".to_string();
                                             } else {
                                                 let ev = self.sysext.criar_evento(self.ext_evt_nome.trim());
+                                                let mut id_final = ev.id;
+                                                let mut db_err = None;
                                                 if let Some(client) = self.db_client.as_mut() {
-                                                    let _ = inserir_evento(client, &ev.nome, &ev.inscritos);
+                                                    match inserir_evento(client, &ev.nome, &ev.inscritos) {
+                                                        Ok(db_id) => {
+                                                            id_final = reatribuir_id_mapa(
+                                                                &mut self.sysext.eventos,
+                                                                ev.id,
+                                                                db_id as u64,
+                                                                |item, nid| item.id = nid,
+                                                            );
+                                                            self.sysext.sincronizar_ids();
+                                                        }
+                                                        Err(e) => db_err = Some(e.to_string()),
+                                                    }
                                                 }
-                                                self.mensagem_status = format!("Evento #{} criado.", ev.id);
+                                                self.mensagem_status = aplicar_aviso_db(
+                                                    format!("Evento #{} criado.", id_final),
+                                                    db_err,
+                                                );
                                                 self.ext_drawer_aberto = false;
                                                 self.salvar_dados();
                                             }
@@ -3586,5 +3950,59 @@ impl eframe::App for ErpApp {
                         });
                 });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq)]
+    struct ItemFake {
+        id: u64,
+        nome: String,
+    }
+
+    #[test]
+    fn reatribuir_id_mapa_atualiza_chave_e_campo_id() {
+        let mut mapa = std::collections::HashMap::new();
+        mapa.insert(
+            1,
+            ItemFake {
+                id: 1,
+                nome: "A".into(),
+            },
+        );
+        let novo = reatribuir_id_mapa(&mut mapa, 1, 42, |item, nid| item.id = nid);
+        assert_eq!(novo, 42);
+        assert!(!mapa.contains_key(&1));
+        assert_eq!(mapa.get(&42).unwrap().id, 42);
+    }
+
+    #[test]
+    fn reatribuir_id_vec_atualiza_ultimo_registro_correspondente() {
+        let mut lista = vec![
+            ItemFake {
+                id: 1,
+                nome: "Antigo".into(),
+            },
+            ItemFake {
+                id: 1,
+                nome: "Novo".into(),
+            },
+        ];
+        let novo = reatribuir_id_vec(&mut lista, 1, 99, |i| i.id, |item, nid| item.id = nid);
+        assert_eq!(novo, 99);
+        assert_eq!(lista[0].id, 1);
+        assert_eq!(lista[1].id, 99);
+    }
+
+    #[test]
+    fn aplicar_aviso_db_formata_mensagem_com_e_sem_erro() {
+        assert_eq!(aplicar_aviso_db("Ok.".into(), None), "Ok.");
+        assert_eq!(
+            aplicar_aviso_db("Ok.".into(), Some("falha".into())),
+            "Ok. (aviso PostgreSQL: falha)"
+        );
     }
 }
