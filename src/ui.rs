@@ -8,22 +8,28 @@ use std::fs;
 use crate::auth::{AuthService, Role, Sessao};
 use crate::db::{
     atualizar_ativo_cadastro, atualizar_ativo_operador, atualizar_ativo_produto,
-    atualizar_cadastro, atualizar_caixa_pdv, atualizar_empresa, atualizar_estagio_crm,
+    atualizar_cadastro, atualizar_caixa_pdv, atualizar_cotacao_aprovada, atualizar_empresa,
+    atualizar_estagio_crm, atualizar_evento_inscritos, atualizar_ordem_producao_concluida,
     atualizar_produto, atualizar_saldo_conta, atualizar_status_duplicata,
     atualizar_status_manifesto, atualizar_status_ordem_servico, atualizar_status_pedido,
-    conectar_e_migrar, inserir_almoxarifado, inserir_cadastro, inserir_caixa_pdv,
-    inserir_cenario_financeiro, inserir_conta_classificacao, inserir_duplicata, inserir_empresa,
-    inserir_manifesto, inserir_operador, inserir_oportunidade_crm, inserir_ordem_servico,
-    inserir_pedido, inserir_produto, inserir_venda_pdv, listar_almoxarifados, listar_cadastros,
-    listar_caixas_pdv, listar_cenarios_financeiros, listar_contas_classificacao, listar_duplicatas,
-    listar_empresas, listar_manifestos, listar_operadores, listar_oportunidades_crm,
-    listar_ordens_servico, listar_pedidos, listar_produtos, listar_vendas_pdv, DbConfig,
+    conectar_e_migrar, inserir_acabamento, inserir_almoxarifado, inserir_cadastro,
+    inserir_caixa_pdv, inserir_cenario_financeiro, inserir_conta_classificacao,
+    inserir_cotacao_compra, inserir_duplicata, inserir_empresa, inserir_evento,
+    inserir_item_ficha_tecnica, inserir_manifesto, inserir_ocorrencia_rodoviaria,
+    inserir_operador, inserir_oportunidade_crm, inserir_ordem_producao, inserir_ordem_servico,
+    inserir_pedido, inserir_produto, inserir_venda_pdv, listar_acabamentos, listar_almoxarifados,
+    listar_cadastros, listar_caixas_pdv, listar_cenarios_financeiros,
+    listar_contas_classificacao, listar_cotacoes_compra, listar_duplicatas, listar_empresas,
+    listar_eventos, listar_fichas_tecnicas, listar_manifestos, listar_ocorrencias_rodoviarias,
+    listar_operadores, listar_oportunidades_crm, listar_ordens_producao, listar_ordens_servico,
+    listar_pedidos, listar_produtos, listar_vendas_pdv, DbConfig,
 };
 use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
 use crate::syscad::{formatar_documento, limpar_documento, PapelCadastro, SysCadService};
 use crate::syscrm::{EstagioFunil, SysCrmService};
 use crate::sysctb::SysCtbService;
 use crate::sysestq::{SysEstqService, TipoMovimentacaoEstoque, TipoOperacaoEstoque};
+use crate::sysext::SysExtService;
 use crate::sysfin::SysFinService;
 use crate::sysped::{ItemPedidoComercial, ParcelaPedido, SysPedService, TipoPedido};
 use crate::syssrv::{InsumoOS, StatusOrdemServico, SysSrvService, TipoInsumo};
@@ -47,6 +53,7 @@ enum Aba {
     SysTrans,
     SysCrm,
     Pdv,
+    SysExt,
     Atualizacoes,
 }
 
@@ -62,6 +69,7 @@ struct PersistenciaDadosRef<'a> {
     systrans: &'a SysTransService,
     syscrm: &'a SysCrmService,
     pdv: &'a PdvService,
+    sysext: &'a SysExtService,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +88,8 @@ struct PersistenciaDados {
     syscrm: SysCrmService,
     #[serde(default)]
     pdv: PdvService,
+    #[serde(default)]
+    sysext: SysExtService,
 }
 
 pub struct ErpApp {
@@ -95,6 +105,7 @@ pub struct ErpApp {
     systrans: SysTransService,
     syscrm: SysCrmService,
     pdv: PdvService,
+    sysext: SysExtService,
     aba_ativa: Aba,
     tema_aplicado: bool,
 
@@ -219,6 +230,28 @@ pub struct ErpApp {
     pdv_desc: String,
     pdv_preco: String,
     pdv_pago: String,
+
+    // SysExt (Módulos Complementares)
+    sysext_subaba: usize, // 0=SysConf, 1=SysBr, 2=SysBuy, 3=SysPCP, 4=SysTec, 5=SysEvt
+    ext_drawer_aberto: bool,
+    ext_filtro: String,
+    ext_acab_desc: String,
+    ext_acab_cor: String,
+    ext_acab_mat: String,
+    ext_ocor_praca: String,
+    ext_ocor_pista: String,
+    ext_ocor_desc: String,
+    ext_cot_forn_id: String,
+    ext_cot_prod_id: String,
+    ext_cot_qtd: String,
+    ext_cot_vlr: String,
+    ext_op_prod_id: String,
+    ext_op_qtd: String,
+    ext_tec_pai_id: String,
+    ext_tec_peca_id: String,
+    ext_tec_qtd: String,
+    ext_evt_nome: String,
+    ext_evt_inscrito_id: String,
 }
 
 impl Default for ErpApp {
@@ -227,8 +260,8 @@ impl Default for ErpApp {
             .ok()
             .and_then(|s| serde_json::from_str::<PersistenciaDados>(&s).ok());
 
-        let (mut auth, mut syscad, mut sysestq, mut sysped, mut sysfin, mut syssrv, mut sysctb, mut systrans, mut syscrm, mut pdv) = match dados {
-            Some(d) => (d.auth, d.syscad, d.sysestq, d.sysped, d.sysfin, d.syssrv, d.sysctb, d.systrans, d.syscrm, d.pdv),
+        let (mut auth, mut syscad, mut sysestq, mut sysped, mut sysfin, mut syssrv, mut sysctb, mut systrans, mut syscrm, mut pdv, mut sysext) = match dados {
+            Some(d) => (d.auth, d.syscad, d.sysestq, d.sysped, d.sysfin, d.syssrv, d.sysctb, d.systrans, d.syscrm, d.pdv, d.sysext),
             None => (
                 AuthService::new(),
                 SysCadService::new(),
@@ -240,6 +273,7 @@ impl Default for ErpApp {
                 SysTransService::new(),
                 SysCrmService::new(),
                 PdvService::new(),
+                SysExtService::new(),
             ),
         };
 
@@ -340,6 +374,36 @@ impl Default for ErpApp {
                     pdv.vendas = vendas;
                 }
             }
+            if let Ok(acabs) = listar_acabamentos(client) {
+                for a in acabs {
+                    sysext.acabamentos.insert(a.id, a);
+                }
+            }
+            if let Ok(ocors) = listar_ocorrencias_rodoviarias(client) {
+                if !ocors.is_empty() {
+                    sysext.ocorrencias = ocors;
+                }
+            }
+            if let Ok(cots) = listar_cotacoes_compra(client) {
+                for c in cots {
+                    sysext.cotacoes.insert(c.id, c);
+                }
+            }
+            if let Ok(ops) = listar_ordens_producao(client) {
+                for op in ops {
+                    sysext.ordens_producao.insert(op.id, op);
+                }
+            }
+            if let Ok(fichas) = listar_fichas_tecnicas(client) {
+                if !fichas.is_empty() {
+                    sysext.fichas_tecnicas = fichas;
+                }
+            }
+            if let Ok(evts) = listar_eventos(client) {
+                for ev in evts {
+                    sysext.eventos.insert(ev.id, ev);
+                }
+            }
             syscad.sincronizar_ids();
             sysestq.sincronizar_ids();
             sysped.sincronizar_ids();
@@ -349,6 +413,7 @@ impl Default for ErpApp {
             systrans.sincronizar_ids();
             syscrm.sincronizar_ids();
             pdv.sincronizar_ids();
+            sysext.sincronizar_ids();
         }
 
         if !auth.contem_usuario("admin") {
@@ -372,6 +437,7 @@ impl Default for ErpApp {
             systrans,
             syscrm,
             pdv,
+            sysext,
             aba_ativa: Aba::SysCad,
             tema_aplicado: false,
             login_usuario: "admin".to_string(),
@@ -477,6 +543,26 @@ impl Default for ErpApp {
             pdv_desc: String::new(),
             pdv_preco: "10.00".to_string(),
             pdv_pago: "20.00".to_string(),
+            sysext_subaba: 0,
+            ext_drawer_aberto: false,
+            ext_filtro: String::new(),
+            ext_acab_desc: String::new(),
+            ext_acab_cor: String::new(),
+            ext_acab_mat: String::new(),
+            ext_ocor_praca: String::new(),
+            ext_ocor_pista: String::new(),
+            ext_ocor_desc: String::new(),
+            ext_cot_forn_id: "1".to_string(),
+            ext_cot_prod_id: "1".to_string(),
+            ext_cot_qtd: "10".to_string(),
+            ext_cot_vlr: "50.00".to_string(),
+            ext_op_prod_id: "1".to_string(),
+            ext_op_qtd: "10".to_string(),
+            ext_tec_pai_id: "1".to_string(),
+            ext_tec_peca_id: "2".to_string(),
+            ext_tec_qtd: "1".to_string(),
+            ext_evt_nome: String::new(),
+            ext_evt_inscrito_id: "1".to_string(),
         }
     }
 }
@@ -494,6 +580,7 @@ impl ErpApp {
             systrans: &self.systrans,
             syscrm: &self.syscrm,
             pdv: &self.pdv,
+            sysext: &self.sysext,
         };
         if let Ok(json) = serde_json::to_string_pretty(&dados) {
             let _ = fs::write(DATA_FILE, json);
@@ -635,6 +722,7 @@ impl eframe::App for ErpApp {
                     (Aba::SysTrans, "Transportes (SysTrans)"),
                     (Aba::SysCrm, "CRM (SysCrm)"),
                     (Aba::Pdv, "PDV (Caixa)"),
+                    (Aba::SysExt, "Complementares (SysExt)"),
                     (Aba::Atualizacoes, "Atualizações"),
                 ];
                 for (aba, label) in nav {
@@ -1820,6 +1908,259 @@ impl eframe::App for ErpApp {
                             });
                         });
                     }
+                    Aba::SysExt => {
+                        ui.horizontal(|ui| {
+                            ui.heading("SysExt — Módulos Complementares");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let btn_label = match self.sysext_subaba {
+                                    0 => "+ Novo Acabamento",
+                                    1 => "+ Nova Ocorrência",
+                                    2 => "+ Nova Cotação",
+                                    3 => "+ Nova OP",
+                                    4 => "+ Nova Peça",
+                                    _ => "+ Novo Evento",
+                                };
+                                if ui.add(egui::Button::new(btn_label).fill(ACCENT)).clicked() {
+                                    match self.sysext_subaba {
+                                        0 => {
+                                            self.ext_acab_desc.clear();
+                                            self.ext_acab_cor.clear();
+                                            self.ext_acab_mat.clear();
+                                        }
+                                        1 => {
+                                            self.ext_ocor_praca.clear();
+                                            self.ext_ocor_pista.clear();
+                                            self.ext_ocor_desc.clear();
+                                        }
+                                        5 => {
+                                            self.ext_evt_nome.clear();
+                                        }
+                                        _ => {}
+                                    }
+                                    self.ext_drawer_aberto = true;
+                                }
+                            });
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut self.sysext_subaba, 0, "Acabamentos (SysConf)");
+                            ui.selectable_value(&mut self.sysext_subaba, 1, "Ocorrências (SysBr)");
+                            ui.selectable_value(&mut self.sysext_subaba, 2, "Compras (SysBuy)");
+                            ui.selectable_value(&mut self.sysext_subaba, 3, "Produção (SysPCP)");
+                            ui.selectable_value(&mut self.sysext_subaba, 4, "Ficha Técnica (SysTec)");
+                            ui.selectable_value(&mut self.sysext_subaba, 5, "Eventos (SysEvt)");
+                        });
+                        ui.add_space(8.0);
+
+                        Self::card_frame().show(ui, |ui| {
+                            if self.sysext_subaba == 0 || self.sysext_subaba == 1 || self.sysext_subaba == 5 {
+                                ui.horizontal(|ui| {
+                                    ui.label("Buscar:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.ext_filtro)
+                                            .hint_text("Filtrar por nome, descrição, cor ou praça...")
+                                            .desired_width(280.0),
+                                    );
+                                });
+                                ui.separator();
+                            }
+                            let filtro = self.ext_filtro.to_lowercase();
+                            match self.sysext_subaba {
+                                0 => {
+                                    let mut lista: Vec<_> = self.sysext.acabamentos.values().cloned().collect();
+                                    lista.sort_by_key(|a| a.id);
+                                    egui::Grid::new("grid_sysext_acab").striped(true).num_columns(4).show(ui, |ui| {
+                                        ui.strong("ID");
+                                        ui.strong("Descrição");
+                                        ui.strong("Cor");
+                                        ui.strong("Material");
+                                        ui.end_row();
+                                        for a in lista {
+                                            if !filtro.is_empty()
+                                                && !a.descricao.to_lowercase().contains(&filtro)
+                                                && !a.cor.to_lowercase().contains(&filtro)
+                                                && !a.material.to_lowercase().contains(&filtro)
+                                            {
+                                                continue;
+                                            }
+                                            ui.label(format!("#{}", a.id));
+                                            ui.label(&a.descricao);
+                                            ui.label(&a.cor);
+                                            ui.label(&a.material);
+                                            ui.end_row();
+                                        }
+                                    });
+                                }
+                                1 => {
+                                    let mut lista = self.sysext.ocorrencias.clone();
+                                    lista.sort_by_key(|o| o.id);
+                                    egui::Grid::new("grid_sysext_ocor").striped(true).num_columns(4).show(ui, |ui| {
+                                        ui.strong("ID");
+                                        ui.strong("Praça");
+                                        ui.strong("Pista");
+                                        ui.strong("Descrição");
+                                        ui.end_row();
+                                        for o in lista {
+                                            if !filtro.is_empty()
+                                                && !o.praca.to_lowercase().contains(&filtro)
+                                                && !o.pista.to_lowercase().contains(&filtro)
+                                                && !o.descricao.to_lowercase().contains(&filtro)
+                                            {
+                                                continue;
+                                            }
+                                            ui.label(format!("#{}", o.id));
+                                            ui.label(&o.praca);
+                                            ui.label(&o.pista);
+                                            ui.label(&o.descricao);
+                                            ui.end_row();
+                                        }
+                                    });
+                                }
+                                2 => {
+                                    let mut lista: Vec<_> = self.sysext.cotacoes.values().cloned().collect();
+                                    lista.sort_by_key(|c| c.id);
+                                    let mut aprovar_id: Option<u64> = None;
+                                    egui::Grid::new("grid_sysext_buy").striped(true).num_columns(8).show(ui, |ui| {
+                                        ui.strong("ID");
+                                        ui.strong("Fornecedor");
+                                        ui.strong("Produto");
+                                        ui.strong("Qtd");
+                                        ui.strong("Vlr Unit.");
+                                        ui.strong("Total");
+                                        ui.strong("Status");
+                                        ui.strong("Ação");
+                                        ui.end_row();
+                                        for c in lista {
+                                            ui.label(format!("#{}", c.id));
+                                            ui.label(format!("#{}", c.fornecedor_id));
+                                            ui.label(format!("#{}", c.produto_id));
+                                            ui.label(format!("{:.2}", c.quantidade));
+                                            ui.label(format!("R$ {:.2}", c.valor_unitario));
+                                            ui.label(format!("R$ {:.2}", c.quantidade * c.valor_unitario));
+                                            ui.label(if c.aprovada { "Aprovada" } else { "Pendente" });
+                                            if !c.aprovada && ui.button("Aprovar").clicked() {
+                                                aprovar_id = Some(c.id);
+                                            } else if c.aprovada {
+                                                ui.label("-");
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                                    if let Some(id) = aprovar_id {
+                                        if self.sysext.aprovar_cotacao(id) {
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let _ = atualizar_cotacao_aprovada(client, id as i64, true);
+                                            }
+                                            self.mensagem_status = format!("Cotação #{} aprovada.", id);
+                                            self.salvar_dados();
+                                        }
+                                    }
+                                }
+                                3 => {
+                                    let mut lista: Vec<_> = self.sysext.ordens_producao.values().cloned().collect();
+                                    lista.sort_by_key(|op| op.id);
+                                    let mut concluir_id: Option<u64> = None;
+                                    egui::Grid::new("grid_sysext_pcp").striped(true).num_columns(5).show(ui, |ui| {
+                                        ui.strong("ID");
+                                        ui.strong("Produto");
+                                        ui.strong("Qtd Planejada");
+                                        ui.strong("Status");
+                                        ui.strong("Ação");
+                                        ui.end_row();
+                                        for op in lista {
+                                            ui.label(format!("#{}", op.id));
+                                            ui.label(format!("#{}", op.produto_id));
+                                            ui.label(format!("{:.2}", op.quantidade_planejada));
+                                            ui.label(if op.concluida { "Concluída" } else { "Aberta" });
+                                            if !op.concluida && ui.button("Concluir").clicked() {
+                                                concluir_id = Some(op.id);
+                                            } else if op.concluida {
+                                                ui.label("-");
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                                    if let Some(id) = concluir_id {
+                                        if self.sysext.concluir_ordem_producao(id) {
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let _ = atualizar_ordem_producao_concluida(client, id as i64, true);
+                                            }
+                                            self.mensagem_status = format!("Ordem de Produção #{} concluída.", id);
+                                            self.salvar_dados();
+                                        }
+                                    }
+                                }
+                                4 => {
+                                    let mut lista = self.sysext.fichas_tecnicas.clone();
+                                    lista.sort_by_key(|i| (i.produto_pai_id, i.peca_id));
+                                    egui::Grid::new("grid_sysext_tec").striped(true).num_columns(3).show(ui, |ui| {
+                                        ui.strong("Produto Pai");
+                                        ui.strong("Peça");
+                                        ui.strong("Quantidade");
+                                        ui.end_row();
+                                        for item in lista {
+                                            ui.label(format!("#{}", item.produto_pai_id));
+                                            ui.label(format!("#{}", item.peca_id));
+                                            ui.label(format!("{:.2}", item.quantidade));
+                                            ui.end_row();
+                                        }
+                                    });
+                                }
+                                _ => {
+                                    ui.horizontal(|ui| {
+                                        ui.label("Cadastro ID para inscrever:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.ext_evt_inscrito_id)
+                                                .desired_width(80.0),
+                                        );
+                                    });
+                                    ui.separator();
+                                    let mut lista: Vec<_> = self.sysext.eventos.values().cloned().collect();
+                                    lista.sort_by_key(|e| e.id);
+                                    let mut inscrever_ev_id: Option<u64> = None;
+                                    egui::Grid::new("grid_sysext_evt").striped(true).num_columns(4).show(ui, |ui| {
+                                        ui.strong("ID");
+                                        ui.strong("Nome");
+                                        ui.strong("Inscritos");
+                                        ui.strong("Ação");
+                                        ui.end_row();
+                                        for ev in lista {
+                                            if !filtro.is_empty() && !ev.nome.to_lowercase().contains(&filtro) {
+                                                continue;
+                                            }
+                                            let ids_str: Vec<String> =
+                                                ev.inscritos.iter().map(|id| format!("#{}", id)).collect();
+                                            ui.label(format!("#{}", ev.id));
+                                            ui.label(&ev.nome);
+                                            ui.label(format!("{} ({})", ev.inscritos.len(), ids_str.join(", ")));
+                                            if ui.button("+ Inscrever").clicked() {
+                                                inscrever_ev_id = Some(ev.id);
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                                    if let Some(ev_id) = inscrever_ev_id {
+                                        let cad_id = self.ext_evt_inscrito_id.trim().parse::<u64>().unwrap_or(1).max(1);
+                                        if self.sysext.inscrever_participante(ev_id, cad_id) {
+                                            if let Some(ev) = self.sysext.eventos.get(&ev_id) {
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    let _ = atualizar_evento_inscritos(
+                                                        client,
+                                                        ev_id as i64,
+                                                        &ev.inscritos,
+                                                    );
+                                                }
+                                            }
+                                            self.mensagem_status = format!(
+                                                "Cadastro #{} inscrito no Evento #{}.",
+                                                cad_id, ev_id
+                                            );
+                                            self.salvar_dados();
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
                     Aba::Atualizacoes => {
                         ui.heading("Atualização Automática");
                         ui.add_space(6.0);
@@ -1865,7 +2206,8 @@ impl eframe::App for ErpApp {
             || (self.aba_ativa == Aba::SysCtb && self.ctb_drawer_aberto)
             || (self.aba_ativa == Aba::SysTrans && self.trans_drawer_aberto)
             || (self.aba_ativa == Aba::SysCrm && self.crm_drawer_aberto)
-            || (self.aba_ativa == Aba::Pdv && self.pdv_drawer_aberto);
+            || (self.aba_ativa == Aba::Pdv && self.pdv_drawer_aberto)
+            || (self.aba_ativa == Aba::SysExt && self.ext_drawer_aberto);
         if drawer_aberto {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.emp_drawer_aberto = false;
@@ -1879,6 +2221,7 @@ impl eframe::App for ErpApp {
                 self.trans_drawer_aberto = false;
                 self.crm_drawer_aberto = false;
                 self.pdv_drawer_aberto = false;
+                self.ext_drawer_aberto = false;
                 self.emp_edit_id = None;
                 self.cad_edit_id = None;
                 self.op_edit_login = None;
@@ -1904,6 +2247,7 @@ impl eframe::App for ErpApp {
                         self.trans_drawer_aberto = false;
                         self.crm_drawer_aberto = false;
                         self.pdv_drawer_aberto = false;
+                        self.ext_drawer_aberto = false;
                         self.emp_edit_id = None;
                         self.cad_edit_id = None;
                         self.op_edit_login = None;
@@ -3053,6 +3397,190 @@ impl eframe::App for ErpApp {
                                 }
                                 if ui.button("Fechar").clicked() {
                                     self.pdv_drawer_aberto = false;
+                                }
+                            });
+                        });
+                });
+        }
+
+        // SlideOver direito para SysExt (Módulos Complementares)
+        if self.aba_ativa == Aba::SysExt && self.ext_drawer_aberto {
+            let screen = ctx.screen_rect();
+            let width = 360.0;
+            egui::Area::new(egui::Id::new("slideover_sysext"))
+                .fixed_pos(egui::pos2(screen.max.x - width, screen.min.y))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(BG_PANEL)
+                        .inner_margin(egui::Margin::same(20.0))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 69)))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(width - 40.0, screen.height() - 40.0));
+                            ui.set_max_width(width - 40.0);
+                            let titulo = match self.sysext_subaba {
+                                0 => "Novo Acabamento (SysConf)",
+                                1 => "Nova Ocorrência (SysBr)",
+                                2 => "Nova Cotação (SysBuy)",
+                                3 => "Nova Ordem de Produção (SysPCP)",
+                                4 => "Nova Peça na Ficha (SysTec)",
+                                _ => "Novo Evento (SysEvt)",
+                            };
+                            ui.heading(titulo);
+                            ui.separator();
+                            egui::ScrollArea::vertical().max_height(screen.height() - 120.0).show(ui, |ui| {
+                                ui.add_space(6.0);
+                                match self.sysext_subaba {
+                                    0 => {
+                                        ui.label("Descrição:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_acab_desc).hint_text("Ex: Verniz Fosco").desired_width(ui.available_width()));
+                                        ui.label("Cor:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_acab_cor).hint_text("Ex: Mogno").desired_width(ui.available_width()));
+                                        ui.label("Material:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_acab_mat).hint_text("Ex: Madeira").desired_width(ui.available_width()));
+                                    }
+                                    1 => {
+                                        ui.label("Praça:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_ocor_praca).hint_text("Ex: Praça 1").desired_width(ui.available_width()));
+                                        ui.label("Pista:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_ocor_pista).hint_text("Ex: Pista 2").desired_width(ui.available_width()));
+                                        ui.label("Descrição da Ocorrência:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_ocor_desc).hint_text("Descreva o ocorrido").desired_width(ui.available_width()));
+                                    }
+                                    2 => {
+                                        ui.label("Fornecedor ID:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_cot_forn_id).desired_width(ui.available_width()));
+                                        ui.label("Produto ID:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_cot_prod_id).desired_width(ui.available_width()));
+                                        ui.horizontal(|ui| {
+                                            ui.label("Qtd:");
+                                            ui.add(egui::TextEdit::singleline(&mut self.ext_cot_qtd).desired_width(80.0));
+                                            ui.label("Vlr Unit.:");
+                                            ui.add(egui::TextEdit::singleline(&mut self.ext_cot_vlr).desired_width(90.0));
+                                        });
+                                    }
+                                    3 => {
+                                        ui.label("Produto ID:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_op_prod_id).desired_width(ui.available_width()));
+                                        ui.label("Quantidade Planejada:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_op_qtd).desired_width(ui.available_width()));
+                                    }
+                                    4 => {
+                                        ui.label("Produto Pai ID:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_tec_pai_id).desired_width(ui.available_width()));
+                                        ui.label("Peça ID:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_tec_peca_id).desired_width(ui.available_width()));
+                                        ui.label("Quantidade:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_tec_qtd).desired_width(ui.available_width()));
+                                    }
+                                    _ => {
+                                        ui.label("Nome do Evento:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_evt_nome).hint_text("Ex: Feira Industrial").desired_width(ui.available_width()));
+                                    }
+                                }
+                            });
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(egui::Button::new("Salvar").fill(ACCENT)).clicked() {
+                                    match self.sysext_subaba {
+                                        0 => {
+                                            if self.ext_acab_desc.trim().is_empty() {
+                                                self.mensagem_status = "Preencha a Descrição do acabamento.".to_string();
+                                            } else {
+                                                let a = self.sysext.criar_acabamento(
+                                                    self.ext_acab_desc.trim(),
+                                                    self.ext_acab_cor.trim(),
+                                                    self.ext_acab_mat.trim(),
+                                                );
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    let _ = inserir_acabamento(client, &a.descricao, &a.cor, &a.material);
+                                                }
+                                                self.mensagem_status = format!("Acabamento #{} criado.", a.id);
+                                                self.ext_drawer_aberto = false;
+                                                self.salvar_dados();
+                                            }
+                                        }
+                                        1 => {
+                                            if self.ext_ocor_praca.trim().is_empty() || self.ext_ocor_desc.trim().is_empty() {
+                                                self.mensagem_status = "Preencha Praça e Descrição da ocorrência.".to_string();
+                                            } else {
+                                                let o = self.sysext.registrar_ocorrencia(
+                                                    self.ext_ocor_praca.trim(),
+                                                    self.ext_ocor_pista.trim(),
+                                                    self.ext_ocor_desc.trim(),
+                                                );
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    let _ = inserir_ocorrencia_rodoviaria(client, &o.praca, &o.pista, &o.descricao);
+                                                }
+                                                self.mensagem_status = format!("Ocorrência #{} registrada.", o.id);
+                                                self.ext_drawer_aberto = false;
+                                                self.salvar_dados();
+                                            }
+                                        }
+                                        2 => {
+                                            let forn_id = self.ext_cot_forn_id.trim().parse::<u64>().unwrap_or(1).max(1);
+                                            let prod_id = self.ext_cot_prod_id.trim().parse::<u64>().unwrap_or(1).max(1);
+                                            let qtd = self.ext_cot_qtd.trim().replace(',', ".").parse::<f64>().unwrap_or(0.0);
+                                            let vlr = self.ext_cot_vlr.trim().replace(',', ".").parse::<f64>().unwrap_or(0.0);
+                                            if qtd <= 0.0 || vlr < 0.0 {
+                                                self.mensagem_status = "Informe quantidade > 0 e valor unitário >= 0.".to_string();
+                                            } else {
+                                                let c = self.sysext.criar_cotacao(forn_id, prod_id, qtd, vlr);
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    let _ = inserir_cotacao_compra(client, forn_id as i64, prod_id as i64, qtd, vlr, c.aprovada);
+                                                }
+                                                self.mensagem_status = format!("Cotação #{} criada.", c.id);
+                                                self.ext_drawer_aberto = false;
+                                                self.salvar_dados();
+                                            }
+                                        }
+                                        3 => {
+                                            let prod_id = self.ext_op_prod_id.trim().parse::<u64>().unwrap_or(1).max(1);
+                                            let qtd = self.ext_op_qtd.trim().replace(',', ".").parse::<f64>().unwrap_or(0.0);
+                                            if qtd <= 0.0 {
+                                                self.mensagem_status = "Informe quantidade planejada > 0.".to_string();
+                                            } else {
+                                                let op = self.sysext.criar_ordem_producao(prod_id, qtd);
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    let _ = inserir_ordem_producao(client, prod_id as i64, qtd, op.concluida);
+                                                }
+                                                self.mensagem_status = format!("Ordem de Produção #{} criada.", op.id);
+                                                self.ext_drawer_aberto = false;
+                                                self.salvar_dados();
+                                            }
+                                        }
+                                        4 => {
+                                            let pai_id = self.ext_tec_pai_id.trim().parse::<u64>().unwrap_or(1).max(1);
+                                            let peca_id = self.ext_tec_peca_id.trim().parse::<u64>().unwrap_or(2).max(1);
+                                            let qtd = self.ext_tec_qtd.trim().replace(',', ".").parse::<f64>().unwrap_or(0.0);
+                                            if self.sysext.adicionar_peca_ficha(pai_id, peca_id, qtd) {
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    let _ = inserir_item_ficha_tecnica(client, pai_id as i64, peca_id as i64, qtd);
+                                                }
+                                                self.mensagem_status = format!("Peça #{} adicionada ao produto #{}.", peca_id, pai_id);
+                                                self.ext_drawer_aberto = false;
+                                                self.salvar_dados();
+                                            } else {
+                                                self.mensagem_status = "Peça rejeitada (quantidade inválida ou ciclo na ficha técnica).".to_string();
+                                            }
+                                        }
+                                        _ => {
+                                            if self.ext_evt_nome.trim().is_empty() {
+                                                self.mensagem_status = "Preencha o Nome do evento.".to_string();
+                                            } else {
+                                                let ev = self.sysext.criar_evento(self.ext_evt_nome.trim());
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    let _ = inserir_evento(client, &ev.nome, &ev.inscritos);
+                                                }
+                                                self.mensagem_status = format!("Evento #{} criado.", ev.id);
+                                                self.ext_drawer_aberto = false;
+                                                self.salvar_dados();
+                                            }
+                                        }
+                                    }
+                                }
+                                if ui.button("Fechar").clicked() {
+                                    self.ext_drawer_aberto = false;
                                 }
                             });
                         });

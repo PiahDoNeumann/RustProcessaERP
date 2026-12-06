@@ -9,6 +9,9 @@ use crate::sysestq::{Almoxarifado, ProdutoEstq};
 use crate::sysfin::{Duplicata, StatusDuplicata};
 use crate::sysped::{PedidoComercial, StatusPedido, TipoPedido};
 use crate::syssrv::{OrdemServico, StatusOrdemServico};
+use crate::sysext::{
+    Acabamento, CotacaoCompra, Evento, ItemFichaTecnica, OcorrenciaRodoviaria, OrdemProducao,
+};
 use crate::systrans::{Manifesto, StatusManifesto, TipoManifesto};
 use postgres::{Client, NoTls};
 use std::collections::HashSet;
@@ -188,6 +191,49 @@ CREATE TABLE IF NOT EXISTS vendas_pdv (
     total DOUBLE PRECISION NOT NULL,
     valor_pago DOUBLE PRECISION NOT NULL,
     troco DOUBLE PRECISION NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS acabamentos (
+    id BIGSERIAL PRIMARY KEY,
+    descricao TEXT NOT NULL,
+    cor TEXT NOT NULL DEFAULT '',
+    material TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS ocorrencias_rodoviarias (
+    id BIGSERIAL PRIMARY KEY,
+    praca TEXT NOT NULL,
+    pista TEXT NOT NULL DEFAULT '',
+    descricao TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cotacoes_compra (
+    id BIGSERIAL PRIMARY KEY,
+    fornecedor_id BIGINT NOT NULL,
+    produto_id BIGINT NOT NULL,
+    quantidade DOUBLE PRECISION NOT NULL,
+    valor_unitario DOUBLE PRECISION NOT NULL,
+    aprovada BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+CREATE TABLE IF NOT EXISTS ordens_producao (
+    id BIGSERIAL PRIMARY KEY,
+    produto_id BIGINT NOT NULL,
+    quantidade_planejada DOUBLE PRECISION NOT NULL,
+    concluida BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+CREATE TABLE IF NOT EXISTS fichas_tecnicas (
+    id BIGSERIAL PRIMARY KEY,
+    produto_pai_id BIGINT NOT NULL,
+    peca_id BIGINT NOT NULL,
+    quantidade DOUBLE PRECISION NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS eventos (
+    id BIGSERIAL PRIMARY KEY,
+    nome TEXT NOT NULL,
+    inscritos_json TEXT NOT NULL DEFAULT '[]'
 );
 "#;
 
@@ -965,6 +1011,242 @@ pub fn listar_operadores(client: &mut Client) -> Result<Vec<Usuario>, postgres::
         .collect())
 }
 
+/// Insere um acabamento (`SysConf`) no PostgreSQL e retorna o ID gerado.
+pub fn inserir_acabamento(
+    client: &mut Client,
+    descricao: &str,
+    cor: &str,
+    material: &str,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO acabamentos (descricao, cor, material) VALUES ($1, $2, $3) RETURNING id",
+        &[&descricao, &cor, &material],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Lista acabamentos (`SysConf`) cadastrados no PostgreSQL.
+pub fn listar_acabamentos(client: &mut Client) -> Result<Vec<Acabamento>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, descricao, cor, material FROM acabamentos ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| Acabamento {
+            id: r.get::<_, i64>(0) as u64,
+            descricao: r.get(1),
+            cor: r.get(2),
+            material: r.get(3),
+        })
+        .collect())
+}
+
+/// Insere uma ocorrência rodoviária (`SysBr`) no PostgreSQL e retorna o ID gerado.
+pub fn inserir_ocorrencia_rodoviaria(
+    client: &mut Client,
+    praca: &str,
+    pista: &str,
+    descricao: &str,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO ocorrencias_rodoviarias (praca, pista, descricao) VALUES ($1, $2, $3) RETURNING id",
+        &[&praca, &pista, &descricao],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Lista ocorrências rodoviárias (`SysBr`) cadastradas no PostgreSQL.
+pub fn listar_ocorrencias_rodoviarias(
+    client: &mut Client,
+) -> Result<Vec<OcorrenciaRodoviaria>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, praca, pista, descricao FROM ocorrencias_rodoviarias ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| OcorrenciaRodoviaria {
+            id: r.get::<_, i64>(0) as u64,
+            praca: r.get(1),
+            pista: r.get(2),
+            descricao: r.get(3),
+        })
+        .collect())
+}
+
+/// Insere uma cotação de compra (`SysBuy`) no PostgreSQL e retorna o ID gerado.
+pub fn inserir_cotacao_compra(
+    client: &mut Client,
+    fornecedor_id: i64,
+    produto_id: i64,
+    quantidade: f64,
+    valor_unitario: f64,
+    aprovada: bool,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO cotacoes_compra (fornecedor_id, produto_id, quantidade, valor_unitario, aprovada) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        &[&fornecedor_id, &produto_id, &quantidade, &valor_unitario, &aprovada],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Atualiza o status de aprovação de uma cotação (`SysBuy`) no PostgreSQL.
+pub fn atualizar_cotacao_aprovada(
+    client: &mut Client,
+    cotacao_id: i64,
+    aprovada: bool,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "UPDATE cotacoes_compra SET aprovada = $1 WHERE id = $2",
+        &[&aprovada, &cotacao_id],
+    )?;
+    Ok(())
+}
+
+/// Lista cotações de compra (`SysBuy`) cadastradas no PostgreSQL.
+pub fn listar_cotacoes_compra(client: &mut Client) -> Result<Vec<CotacaoCompra>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, fornecedor_id, produto_id, quantidade, valor_unitario, aprovada FROM cotacoes_compra ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| CotacaoCompra {
+            id: r.get::<_, i64>(0) as u64,
+            fornecedor_id: r.get::<_, i64>(1) as u64,
+            produto_id: r.get::<_, i64>(2) as u64,
+            quantidade: r.get(3),
+            valor_unitario: r.get(4),
+            aprovada: r.get(5),
+        })
+        .collect())
+}
+
+/// Insere uma ordem de produção (`SysPCP`) no PostgreSQL e retorna o ID gerado.
+pub fn inserir_ordem_producao(
+    client: &mut Client,
+    produto_id: i64,
+    quantidade_planejada: f64,
+    concluida: bool,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO ordens_producao (produto_id, quantidade_planejada, concluida) VALUES ($1, $2, $3) RETURNING id",
+        &[&produto_id, &quantidade_planejada, &concluida],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Atualiza o status de conclusão de uma ordem de produção (`SysPCP`) no PostgreSQL.
+pub fn atualizar_ordem_producao_concluida(
+    client: &mut Client,
+    op_id: i64,
+    concluida: bool,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "UPDATE ordens_producao SET concluida = $1 WHERE id = $2",
+        &[&concluida, &op_id],
+    )?;
+    Ok(())
+}
+
+/// Lista ordens de produção (`SysPCP`) cadastradas no PostgreSQL.
+pub fn listar_ordens_producao(client: &mut Client) -> Result<Vec<OrdemProducao>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, produto_id, quantidade_planejada, concluida FROM ordens_producao ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| OrdemProducao {
+            id: r.get::<_, i64>(0) as u64,
+            produto_id: r.get::<_, i64>(1) as u64,
+            quantidade_planejada: r.get(2),
+            concluida: r.get(3),
+        })
+        .collect())
+}
+
+/// Insere um item de ficha técnica (`SysTec`) no PostgreSQL e retorna o ID gerado.
+pub fn inserir_item_ficha_tecnica(
+    client: &mut Client,
+    produto_pai_id: i64,
+    peca_id: i64,
+    quantidade: f64,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO fichas_tecnicas (produto_pai_id, peca_id, quantidade) VALUES ($1, $2, $3) RETURNING id",
+        &[&produto_pai_id, &peca_id, &quantidade],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Lista itens de ficha técnica (`SysTec`) cadastrados no PostgreSQL.
+pub fn listar_fichas_tecnicas(
+    client: &mut Client,
+) -> Result<Vec<ItemFichaTecnica>, postgres::Error> {
+    let rows = client.query(
+        "SELECT produto_pai_id, peca_id, quantidade FROM fichas_tecnicas ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| ItemFichaTecnica {
+            produto_pai_id: r.get::<_, i64>(0) as u64,
+            peca_id: r.get::<_, i64>(1) as u64,
+            quantidade: r.get(2),
+        })
+        .collect())
+}
+
+/// Insere um evento (`SysEvt`) no PostgreSQL e retorna o ID gerado.
+pub fn inserir_evento(
+    client: &mut Client,
+    nome: &str,
+    inscritos: &[u64],
+) -> Result<i64, postgres::Error> {
+    let inscritos_json = serde_json::to_string(inscritos).unwrap_or_else(|_| "[]".to_string());
+    let row = client.query_one(
+        "INSERT INTO eventos (nome, inscritos_json) VALUES ($1, $2) RETURNING id",
+        &[&nome, &inscritos_json],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Atualiza a lista de inscritos de um evento (`SysEvt`) no PostgreSQL.
+pub fn atualizar_evento_inscritos(
+    client: &mut Client,
+    evento_id: i64,
+    inscritos: &[u64],
+) -> Result<(), postgres::Error> {
+    let inscritos_json = serde_json::to_string(inscritos).unwrap_or_else(|_| "[]".to_string());
+    client.execute(
+        "UPDATE eventos SET inscritos_json = $1 WHERE id = $2",
+        &[&inscritos_json, &evento_id],
+    )?;
+    Ok(())
+}
+
+/// Lista eventos (`SysEvt`) cadastrados no PostgreSQL.
+pub fn listar_eventos(client: &mut Client) -> Result<Vec<Evento>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, nome, inscritos_json FROM eventos ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let inscritos_json: String = r.get(2);
+            let inscritos = serde_json::from_str::<Vec<u64>>(&inscritos_json).unwrap_or_default();
+            Evento {
+                id: r.get::<_, i64>(0) as u64,
+                nome: r.get(1),
+                inscritos,
+            }
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -977,5 +1259,9 @@ mod tests {
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS produtos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS pedidos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS duplicatas"));
+        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS acabamentos"));
+        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS cotacoes_compra"));
+        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS ordens_producao"));
+        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS eventos"));
     }
 }
