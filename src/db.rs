@@ -1,5 +1,6 @@
 //! Camada de persistência PostgreSQL para o RustProcessaERP.
 
+use crate::auth::{Role, Usuario};
 use crate::pdv::{CaixaPdv, FormaPagamento, VendaPdv};
 use crate::syscad::{CadastroUnificado, Empresa, PapelCadastro};
 use crate::syscrm::{EstagioFunil, OportunidadeCrm};
@@ -15,6 +16,16 @@ use std::env;
 
 /// Schema inicial em PostgreSQL equivalente às entidades centrais migradas do DelphiProcessaERP.
 pub const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS operadores (
+    login TEXT PRIMARY KEY,
+    senha_hash BIGINT NOT NULL,
+    role TEXT NOT NULL,
+    email TEXT NOT NULL DEFAULT '',
+    empresa_padrao_id BIGINT NOT NULL DEFAULT 1,
+    limite_desconto DOUBLE PRECISION NOT NULL DEFAULT 0,
+    ativo BOOLEAN NOT NULL DEFAULT TRUE
+);
+
 CREATE TABLE IF NOT EXISTS empresas (
     id BIGSERIAL PRIMARY KEY,
     razao_social TEXT NOT NULL,
@@ -898,12 +909,69 @@ pub fn listar_vendas_pdv(client: &mut Client) -> Result<Vec<VendaPdv>, postgres:
         .collect())
 }
 
+/// Insere ou atualiza um operador no PostgreSQL (campos alinhados a `OPERADORES` do `SysMan.sql`).
+pub fn inserir_operador(client: &mut Client, u: &Usuario) -> Result<(), postgres::Error> {
+    let senha_hash = u.senha_hash() as i64;
+    let empresa_padrao_id = u.empresa_padrao_id as i64;
+    let role_str = u.role.as_str();
+    client.execute(
+        "INSERT INTO operadores (login, senha_hash, role, email, empresa_padrao_id, limite_desconto, ativo) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (login) DO UPDATE SET senha_hash = EXCLUDED.senha_hash, role = EXCLUDED.role, email = EXCLUDED.email, empresa_padrao_id = EXCLUDED.empresa_padrao_id, limite_desconto = EXCLUDED.limite_desconto, ativo = EXCLUDED.ativo",
+        &[
+            &u.login,
+            &senha_hash,
+            &role_str,
+            &u.email,
+            &empresa_padrao_id,
+            &u.limite_desconto,
+            &u.ativo,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Atualiza o estado ativo/inativo de um operador no PostgreSQL.
+pub fn atualizar_ativo_operador(
+    client: &mut Client,
+    login: &str,
+    ativo: bool,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "UPDATE operadores SET ativo = $1 WHERE login = $2",
+        &[&ativo, &login],
+    )?;
+    Ok(())
+}
+
+/// Lista operadores cadastrados no PostgreSQL.
+pub fn listar_operadores(client: &mut Client) -> Result<Vec<Usuario>, postgres::Error> {
+    let rows = client.query(
+        "SELECT login, senha_hash, role, email, empresa_padrao_id, limite_desconto, ativo FROM operadores ORDER BY login",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let role_str: String = r.get(2);
+            Usuario::from_db(
+                r.get(0),
+                r.get::<_, i64>(1) as u64,
+                Role::from_str_db(&role_str),
+                r.get(3),
+                r.get::<_, i64>(4) as u64,
+                r.get(5),
+                r.get(6),
+            )
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn schema_sql_contem_tabelas_principais() {
+        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS operadores"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS empresas"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS cadastros"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS produtos"));

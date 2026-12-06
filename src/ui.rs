@@ -7,16 +7,17 @@ use std::fs;
 
 use crate::auth::{AuthService, Role, Sessao};
 use crate::db::{
-    atualizar_ativo_cadastro, atualizar_ativo_produto, atualizar_cadastro, atualizar_caixa_pdv,
-    atualizar_empresa, atualizar_estagio_crm, atualizar_produto, atualizar_saldo_conta,
-    atualizar_status_duplicata, atualizar_status_manifesto, atualizar_status_ordem_servico,
-    atualizar_status_pedido, conectar_e_migrar, inserir_almoxarifado, inserir_cadastro,
-    inserir_caixa_pdv, inserir_cenario_financeiro, inserir_conta_classificacao, inserir_duplicata,
-    inserir_empresa, inserir_manifesto, inserir_oportunidade_crm, inserir_ordem_servico,
+    atualizar_ativo_cadastro, atualizar_ativo_operador, atualizar_ativo_produto,
+    atualizar_cadastro, atualizar_caixa_pdv, atualizar_empresa, atualizar_estagio_crm,
+    atualizar_produto, atualizar_saldo_conta, atualizar_status_duplicata,
+    atualizar_status_manifesto, atualizar_status_ordem_servico, atualizar_status_pedido,
+    conectar_e_migrar, inserir_almoxarifado, inserir_cadastro, inserir_caixa_pdv,
+    inserir_cenario_financeiro, inserir_conta_classificacao, inserir_duplicata, inserir_empresa,
+    inserir_manifesto, inserir_operador, inserir_oportunidade_crm, inserir_ordem_servico,
     inserir_pedido, inserir_produto, inserir_venda_pdv, listar_almoxarifados, listar_cadastros,
     listar_caixas_pdv, listar_cenarios_financeiros, listar_contas_classificacao, listar_duplicatas,
-    listar_empresas, listar_manifestos, listar_oportunidades_crm, listar_ordens_servico,
-    listar_pedidos, listar_produtos, listar_vendas_pdv, DbConfig,
+    listar_empresas, listar_manifestos, listar_operadores, listar_oportunidades_crm,
+    listar_ordens_servico, listar_pedidos, listar_produtos, listar_vendas_pdv, DbConfig,
 };
 use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
 use crate::syscad::{formatar_documento, limpar_documento, PapelCadastro, SysCadService};
@@ -51,6 +52,7 @@ enum Aba {
 
 #[derive(Serialize)]
 struct PersistenciaDadosRef<'a> {
+    auth: &'a AuthService,
     syscad: &'a SysCadService,
     sysestq: &'a SysEstqService,
     sysped: &'a SysPedService,
@@ -64,6 +66,8 @@ struct PersistenciaDadosRef<'a> {
 
 #[derive(Deserialize)]
 struct PersistenciaDados {
+    #[serde(default)]
+    auth: AuthService,
     syscad: SysCadService,
     sysestq: SysEstqService,
     sysped: SysPedService,
@@ -98,12 +102,21 @@ pub struct ErpApp {
     login_senha: String,
     mensagem_status: String,
 
-    // SysCad
-    syscad_subaba: usize, // 0 = Cadastro Unificado, 1 = Empresas
+    // SysCad / SysMan
+    syscad_subaba: usize, // 0 = Cadastro Unificado, 1 = Empresas, 2 = Operadores
     emp_drawer_aberto: bool,
     emp_edit_id: Option<u64>,
     cad_drawer_aberto: bool,
     cad_edit_id: Option<u64>,
+    op_drawer_aberto: bool,
+    op_edit_login: Option<String>,
+    op_filtro: String,
+    op_login: String,
+    op_senha: String,
+    op_role: Role,
+    op_email: String,
+    op_emp_padrao: String,
+    op_lim_desc: String,
     emp_razao: String,
     emp_fantasia: String,
     emp_cnpj: String,
@@ -210,15 +223,14 @@ pub struct ErpApp {
 
 impl Default for ErpApp {
     fn default() -> Self {
-        let mut auth = AuthService::new();
-        let _ = auth.cadastrar_usuario("admin", "1234", Role::Admin);
         let dados = fs::read_to_string(DATA_FILE)
             .ok()
             .and_then(|s| serde_json::from_str::<PersistenciaDados>(&s).ok());
 
-        let (mut syscad, mut sysestq, mut sysped, mut sysfin, mut syssrv, mut sysctb, mut systrans, mut syscrm, mut pdv) = match dados {
-            Some(d) => (d.syscad, d.sysestq, d.sysped, d.sysfin, d.syssrv, d.sysctb, d.systrans, d.syscrm, d.pdv),
+        let (mut auth, mut syscad, mut sysestq, mut sysped, mut sysfin, mut syssrv, mut sysctb, mut systrans, mut syscrm, mut pdv) = match dados {
+            Some(d) => (d.auth, d.syscad, d.sysestq, d.sysped, d.sysfin, d.syssrv, d.sysctb, d.systrans, d.syscrm, d.pdv),
             None => (
+                AuthService::new(),
                 SysCadService::new(),
                 SysEstqService::new(),
                 SysPedService::new(),
@@ -240,6 +252,11 @@ impl Default for ErpApp {
         };
 
         if let Some(client) = db_client.as_mut() {
+            if let Ok(operadores) = listar_operadores(client) {
+                for op in operadores {
+                    auth.carregar_usuario_db(op);
+                }
+            }
             if let Ok(emps) = listar_empresas(client) {
                 for emp in emps {
                     syscad.empresas.insert(emp.id, emp);
@@ -334,6 +351,14 @@ impl Default for ErpApp {
             pdv.sincronizar_ids();
         }
 
+        if !auth.contem_usuario("admin") {
+            if let Ok(admin) = auth.cadastrar_operador_completo("admin", "1234", Role::Admin, "", 1, 0.0) {
+                if let Some(client) = db_client.as_mut() {
+                    let _ = inserir_operador(client, &admin);
+                }
+            }
+        }
+
         Self {
             auth,
             sessao: None,
@@ -357,6 +382,15 @@ impl Default for ErpApp {
             emp_edit_id: None,
             cad_drawer_aberto: false,
             cad_edit_id: None,
+            op_drawer_aberto: false,
+            op_edit_login: None,
+            op_filtro: String::new(),
+            op_login: String::new(),
+            op_senha: String::new(),
+            op_role: Role::Operador,
+            op_email: String::new(),
+            op_emp_padrao: "1".to_string(),
+            op_lim_desc: "0.0".to_string(),
             emp_razao: String::new(),
             emp_fantasia: String::new(),
             emp_cnpj: String::new(),
@@ -450,6 +484,7 @@ impl Default for ErpApp {
 impl ErpApp {
     fn salvar_dados(&self) {
         let dados = PersistenciaDadosRef {
+            auth: &self.auth,
             syscad: &self.syscad,
             sysestq: &self.sysestq,
             sysped: &self.sysped,
@@ -657,18 +692,37 @@ impl eframe::App for ErpApp {
                                         self.cad_papeis = [true, false, false, false];
                                         self.cad_drawer_aberto = true;
                                     }
-                                } else if ui.add(egui::Button::new("+ Nova Empresa").fill(ACCENT)).clicked() {
-                                    self.emp_edit_id = None;
-                                    self.emp_razao.clear();
-                                    self.emp_fantasia.clear();
-                                    self.emp_cnpj.clear();
-                                    self.emp_drawer_aberto = true;
+                                } else if self.syscad_subaba == 1 {
+                                    if ui.add(egui::Button::new("+ Nova Empresa").fill(ACCENT)).clicked() {
+                                        self.emp_edit_id = None;
+                                        self.emp_razao.clear();
+                                        self.emp_fantasia.clear();
+                                        self.emp_cnpj.clear();
+                                        self.emp_ie.clear();
+                                        self.emp_uf.clear();
+                                        self.emp_end.clear();
+                                        self.emp_num.clear();
+                                        self.emp_cmp.clear();
+                                        self.emp_cep.clear();
+                                        self.emp_fone.clear();
+                                        self.emp_drawer_aberto = true;
+                                    }
+                                } else if ui.add(egui::Button::new("+ Novo Operador").fill(ACCENT)).clicked() {
+                                    self.op_edit_login = None;
+                                    self.op_login.clear();
+                                    self.op_senha.clear();
+                                    self.op_role = Role::Operador;
+                                    self.op_email.clear();
+                                    self.op_emp_padrao = "1".to_string();
+                                    self.op_lim_desc = "0.0".to_string();
+                                    self.op_drawer_aberto = true;
                                 }
                             });
                         });
                         ui.horizontal(|ui| {
                             ui.selectable_value(&mut self.syscad_subaba, 0, "Cadastro Unificado");
                             ui.selectable_value(&mut self.syscad_subaba, 1, "Empresas");
+                            ui.selectable_value(&mut self.syscad_subaba, 2, "Operadores (SysMan)");
                         });
                         ui.add_space(8.0);
 
@@ -762,7 +816,7 @@ impl eframe::App for ErpApp {
                                     self.salvar_dados();
                                 }
                             });
-                        } else {
+                        } else if self.syscad_subaba == 1 {
                             Self::card_frame().show(ui, |ui| {
                                 let mut empresas_ord: Vec<_> = self.syscad.empresas.values().cloned().collect();
                                 empresas_ord.sort_by_key(|e| e.id);
@@ -797,6 +851,107 @@ impl eframe::App for ErpApp {
                                         self.emp_cep = emp.cep.clone();
                                         self.emp_fone = emp.telefone_comercial.clone();
                                         self.emp_drawer_aberto = true;
+                                    }
+                                }
+                            });
+                        } else {
+                            Self::card_frame().show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Buscar:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.op_filtro)
+                                            .hint_text("Login ou e-mail...")
+                                            .desired_width(260.0),
+                                    );
+                                });
+                                ui.separator();
+                                let filtro = self.op_filtro.to_lowercase();
+                                let mut ops_ord: Vec<_> = self.auth.usuarios().values().cloned().collect();
+                                ops_ord.sort_by(|a, b| a.login.cmp(&b.login));
+                                let mut editar_op: Option<String> = None;
+                                let mut toggle_op: Option<(String, bool)> = None;
+                                egui::Grid::new("grid_operadores").striped(true).num_columns(7).show(ui, |ui| {
+                                    ui.strong("Login");
+                                    ui.strong("Perfil");
+                                    ui.strong("E-mail");
+                                    ui.strong("Emp. Padrão");
+                                    ui.strong("Lim. Desc.%");
+                                    ui.strong("Status");
+                                    ui.strong("Ações");
+                                    ui.end_row();
+                                    for op in ops_ord {
+                                        if !filtro.is_empty()
+                                            && !op.login.to_lowercase().contains(&filtro)
+                                            && !op.email.to_lowercase().contains(&filtro)
+                                        {
+                                            continue;
+                                        }
+                                        ui.label(&op.login);
+                                        ui.label(op.role.as_str());
+                                        ui.label(if op.email.is_empty() { "-" } else { &op.email });
+                                        ui.label(format!("#{}", op.empresa_padrao_id));
+                                        ui.label(format!("{:.1}%", op.limite_desconto));
+                                        ui.label(if op.ativo { "Ativo" } else { "Inativo" });
+                                        ui.horizontal(|ui| {
+                                            if ui.button("Editar").clicked() {
+                                                editar_op = Some(op.login.clone());
+                                            }
+                                            let lbl = if op.ativo { "Inativar" } else { "Reativar" };
+                                            if ui.button(lbl).clicked() {
+                                                toggle_op = Some((op.login.clone(), !op.ativo));
+                                            }
+                                        });
+                                        ui.end_row();
+                                    }
+                                });
+                                if let Some(login) = editar_op {
+                                    if let Some(op) = self.auth.usuarios().get(&login) {
+                                        self.op_edit_login = Some(op.login.clone());
+                                        self.op_login = op.login.clone();
+                                        self.op_senha.clear();
+                                        self.op_role = op.role.clone();
+                                        self.op_email = op.email.clone();
+                                        self.op_emp_padrao = op.empresa_padrao_id.to_string();
+                                        self.op_lim_desc = format!("{:.1}", op.limite_desconto);
+                                        self.op_drawer_aberto = true;
+                                    }
+                                }
+                                if let Some((login, novo_ativo)) = toggle_op {
+                                    let eh_proprio = self
+                                        .sessao
+                                        .as_ref()
+                                        .map(|s| s.login.as_str())
+                                        == Some(login.as_str());
+                                    if !novo_ativo && eh_proprio {
+                                        self.mensagem_status =
+                                            "Não é possível inativar o operador conectado na sessão atual."
+                                                .to_string();
+                                    } else {
+                                        let res = if novo_ativo {
+                                            self.auth.reativar_usuario(&login)
+                                        } else {
+                                            self.auth.inativar_usuario(&login)
+                                        };
+                                        match res {
+                                            Ok(()) => {
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    let _ = atualizar_ativo_operador(
+                                                        client,
+                                                        &login,
+                                                        novo_ativo,
+                                                    );
+                                                }
+                                                self.mensagem_status = format!(
+                                                    "Operador '{}' {}.",
+                                                    login,
+                                                    if novo_ativo { "reativado" } else { "inativado" }
+                                                );
+                                                self.salvar_dados();
+                                            }
+                                            Err(e) => {
+                                                self.mensagem_status = format!("Erro: {:?}", e);
+                                            }
+                                        }
                                     }
                                 }
                             });
@@ -1702,7 +1857,7 @@ impl eframe::App for ErpApp {
 
         // Backdrop modal para fechar SlideOver ao clicar fora ou pressionar Esc
         let drawer_aberto = (self.aba_ativa == Aba::SysCad
-            && (self.emp_drawer_aberto || self.cad_drawer_aberto))
+            && (self.emp_drawer_aberto || self.cad_drawer_aberto || self.op_drawer_aberto))
             || (self.aba_ativa == Aba::SysEstq && self.prod_drawer_aberto)
             || (self.aba_ativa == Aba::SysPed && self.ped_drawer_aberto)
             || (self.aba_ativa == Aba::SysFin && self.fin_drawer_aberto)
@@ -1715,6 +1870,7 @@ impl eframe::App for ErpApp {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.emp_drawer_aberto = false;
                 self.cad_drawer_aberto = false;
+                self.op_drawer_aberto = false;
                 self.prod_drawer_aberto = false;
                 self.ped_drawer_aberto = false;
                 self.fin_drawer_aberto = false;
@@ -1725,6 +1881,7 @@ impl eframe::App for ErpApp {
                 self.pdv_drawer_aberto = false;
                 self.emp_edit_id = None;
                 self.cad_edit_id = None;
+                self.op_edit_login = None;
                 self.prod_edit_id = None;
             }
             let screen_rect = ctx.screen_rect();
@@ -1738,6 +1895,7 @@ impl eframe::App for ErpApp {
                     if resp.clicked() {
                         self.emp_drawer_aberto = false;
                         self.cad_drawer_aberto = false;
+                        self.op_drawer_aberto = false;
                         self.prod_drawer_aberto = false;
                         self.ped_drawer_aberto = false;
                         self.fin_drawer_aberto = false;
@@ -1748,6 +1906,7 @@ impl eframe::App for ErpApp {
                         self.pdv_drawer_aberto = false;
                         self.emp_edit_id = None;
                         self.cad_edit_id = None;
+                        self.op_edit_login = None;
                         self.prod_edit_id = None;
                     }
                 });
@@ -2030,6 +2189,154 @@ impl eframe::App for ErpApp {
                                 if ui.button("Fechar").clicked() {
                                     self.cad_drawer_aberto = false;
                                     self.cad_edit_id = None;
+                                }
+                            });
+                        });
+                });
+        }
+
+        // SlideOver direito para Operador (SysMan / Order::Foreground acima do backdrop)
+        if self.aba_ativa == Aba::SysCad && self.op_drawer_aberto {
+            let screen = ctx.screen_rect();
+            let width = 360.0;
+            egui::Area::new(egui::Id::new("slideover_operador"))
+                .fixed_pos(egui::pos2(screen.max.x - width, screen.min.y))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(BG_PANEL)
+                        .inner_margin(egui::Margin::same(20.0))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 69)))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(width - 40.0, screen.height() - 40.0));
+                            ui.set_max_width(width - 40.0);
+                            ui.heading(if self.op_edit_login.is_some() {
+                                "Editar Operador"
+                            } else {
+                                "Novo Operador"
+                            });
+                            ui.separator();
+                            egui::ScrollArea::vertical().max_height(screen.height() - 120.0).show(ui, |ui| {
+                                ui.add_space(6.0);
+                                ui.label("Login:");
+                                ui.add_enabled(
+                                    self.op_edit_login.is_none(),
+                                    egui::TextEdit::singleline(&mut self.op_login)
+                                        .hint_text("Ex: joao.silva")
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.label("Senha:");
+                                let senha_hint = if self.op_edit_login.is_some() {
+                                    "Deixe em branco para manter"
+                                } else {
+                                    "Mínimo 4 caracteres"
+                                };
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.op_senha)
+                                        .password(true)
+                                        .hint_text(senha_hint)
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.label("Perfil:");
+                                egui::ComboBox::from_id_salt("cb_op_role")
+                                    .selected_text(self.op_role.as_str())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.op_role, Role::Operador, "OPERADOR");
+                                        ui.selectable_value(&mut self.op_role, Role::Admin, "ADMIN");
+                                    });
+                                ui.label("E-mail:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.op_email)
+                                        .hint_text("operador@empresa.com")
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label("Empresa Padrão (ID):");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.op_emp_padrao)
+                                            .desired_width(60.0),
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Limite de Desconto (%):");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.op_lim_desc)
+                                            .desired_width(80.0),
+                                    );
+                                });
+                            });
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                let lbl = if self.op_edit_login.is_some() {
+                                    "Salvar Alteração"
+                                } else {
+                                    "Salvar"
+                                };
+                                if ui.add(egui::Button::new(lbl).fill(ACCENT)).clicked() {
+                                    let emp_id = self.op_emp_padrao.trim().parse::<u64>().unwrap_or(1).max(1);
+                                    let lim_desc = self
+                                        .op_lim_desc
+                                        .trim()
+                                        .replace(',', ".")
+                                        .parse::<f64>()
+                                        .unwrap_or(0.0)
+                                        .clamp(0.0, 100.0);
+
+                                    if let Some(edit_login) = self.op_edit_login.clone() {
+                                        let nova_senha = if self.op_senha.is_empty() {
+                                            None
+                                        } else {
+                                            Some(self.op_senha.as_str())
+                                        };
+                                        match self.auth.atualizar_operador(
+                                            &edit_login,
+                                            self.op_role.clone(),
+                                            &self.op_email,
+                                            emp_id,
+                                            lim_desc,
+                                            nova_senha,
+                                        ) {
+                                            Ok(u) => {
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    let _ = inserir_operador(client, &u);
+                                                }
+                                                self.mensagem_status =
+                                                    format!("Operador '{}' atualizado.", u.login);
+                                                self.op_edit_login = None;
+                                                self.op_drawer_aberto = false;
+                                                self.salvar_dados();
+                                            }
+                                            Err(e) => {
+                                                self.mensagem_status = format!("Erro: {:?}", e);
+                                            }
+                                        }
+                                    } else {
+                                        match self.auth.cadastrar_operador_completo(
+                                            &self.op_login,
+                                            &self.op_senha,
+                                            self.op_role.clone(),
+                                            &self.op_email,
+                                            emp_id,
+                                            lim_desc,
+                                        ) {
+                                            Ok(u) => {
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    let _ = inserir_operador(client, &u);
+                                                }
+                                                self.mensagem_status =
+                                                    format!("Operador '{}' criado.", u.login);
+                                                self.op_drawer_aberto = false;
+                                                self.salvar_dados();
+                                            }
+                                            Err(e) => {
+                                                self.mensagem_status = format!("Erro: {:?}", e);
+                                            }
+                                        }
+                                    }
+                                }
+                                if ui.button("Fechar").clicked() {
+                                    self.op_drawer_aberto = false;
+                                    self.op_edit_login = None;
                                 }
                             });
                         });
