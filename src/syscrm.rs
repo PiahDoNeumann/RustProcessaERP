@@ -13,6 +13,28 @@ pub enum EstagioFunil {
     Perdido,
 }
 
+impl EstagioFunil {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EstagioFunil::Prospeccao => "Prospeccao",
+            EstagioFunil::Proposta => "Proposta",
+            EstagioFunil::Negociacao => "Negociacao",
+            EstagioFunil::Ganho => "Ganho",
+            EstagioFunil::Perdido => "Perdido",
+        }
+    }
+
+    pub fn from_str_db(s: &str) -> Self {
+        match s {
+            "Proposta" => EstagioFunil::Proposta,
+            "Negociacao" => EstagioFunil::Negociacao,
+            "Ganho" => EstagioFunil::Ganho,
+            "Perdido" => EstagioFunil::Perdido,
+            _ => EstagioFunil::Prospeccao,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InteracaoCrm {
     pub operador: String,
@@ -60,6 +82,9 @@ impl SysCrmService {
         if valor_estimado < 0.0 {
             return Err(SysCrmError::ValorInvalido);
         }
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
         let id = self.next_id;
         self.next_id += 1;
         let op = OportunidadeCrm {
@@ -103,6 +128,12 @@ impl SysCrmService {
             .ok_or(SysCrmError::OportunidadeNaoEncontrada)?;
         op.estagio = estagio;
         Ok(())
+    }
+
+    pub fn sincronizar_ids(&mut self) {
+        if let Some(&max_id) = self.oportunidades.keys().max() {
+            self.next_id = self.next_id.max(max_id + 1);
+        }
     }
 }
 

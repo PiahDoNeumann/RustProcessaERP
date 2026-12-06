@@ -1,6 +1,8 @@
 //! Camada de persistência PostgreSQL para o RustProcessaERP.
 
+use crate::pdv::{CaixaPdv, FormaPagamento, VendaPdv};
 use crate::syscad::{CadastroUnificado, Empresa, PapelCadastro};
+use crate::syscrm::{EstagioFunil, OportunidadeCrm};
 use crate::sysctb::{CenarioFinanceiro, ClassificacaoConta};
 use crate::sysestq::{Almoxarifado, ProdutoEstq};
 use crate::sysfin::{Duplicata, StatusDuplicata};
@@ -149,6 +151,32 @@ CREATE TABLE IF NOT EXISTS manifestos (
     placa_veiculo TEXT NOT NULL,
     motorista TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oportunidades_crm (
+    id BIGSERIAL PRIMARY KEY,
+    empresa_id BIGINT NOT NULL REFERENCES empresas(id),
+    cadastro_id BIGINT NOT NULL REFERENCES cadastros(id),
+    titulo TEXT NOT NULL,
+    valor_estimado DOUBLE PRECISION NOT NULL DEFAULT 0,
+    estagio TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS caixas_pdv (
+    id BIGSERIAL PRIMARY KEY,
+    operador TEXT NOT NULL,
+    saldo_inicial DOUBLE PRECISION NOT NULL DEFAULT 0,
+    total_vendas DOUBLE PRECISION NOT NULL DEFAULT 0,
+    aberto BOOLEAN NOT NULL DEFAULT TRUE
+);
+
+CREATE TABLE IF NOT EXISTS vendas_pdv (
+    id BIGSERIAL PRIMARY KEY,
+    caixa_id BIGINT NOT NULL REFERENCES caixas_pdv(id),
+    forma_pagamento TEXT NOT NULL,
+    total DOUBLE PRECISION NOT NULL,
+    valor_pago DOUBLE PRECISION NOT NULL,
+    troco DOUBLE PRECISION NOT NULL
 );
 "#;
 
@@ -729,6 +757,142 @@ pub fn listar_manifestos(client: &mut Client) -> Result<Vec<Manifesto>, postgres
                 motorista: r.get(4),
                 status: StatusManifesto::from_str_db(&status_str),
                 conhecimentos: Vec::new(),
+            }
+        })
+        .collect())
+}
+
+/// Insere uma oportunidade CRM no PostgreSQL e retorna o ID gerado.
+pub fn inserir_oportunidade_crm(
+    client: &mut Client,
+    empresa_id: i64,
+    cadastro_id: i64,
+    titulo: &str,
+    valor_estimado: f64,
+    estagio: &str,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO oportunidades_crm (empresa_id, cadastro_id, titulo, valor_estimado, estagio) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        &[&empresa_id, &cadastro_id, &titulo, &valor_estimado, &estagio],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Atualiza o estágio de uma oportunidade CRM no PostgreSQL.
+pub fn atualizar_estagio_crm(
+    client: &mut Client,
+    oportunidade_id: i64,
+    estagio: &str,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "UPDATE oportunidades_crm SET estagio = $1 WHERE id = $2",
+        &[&estagio, &oportunidade_id],
+    )?;
+    Ok(())
+}
+
+/// Lista oportunidades CRM cadastradas no PostgreSQL.
+pub fn listar_oportunidades_crm(client: &mut Client) -> Result<Vec<OportunidadeCrm>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, empresa_id, cadastro_id, titulo, valor_estimado, estagio FROM oportunidades_crm ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let est_str: String = r.get(5);
+            OportunidadeCrm {
+                id: r.get::<_, i64>(0) as u64,
+                empresa_id: r.get::<_, i64>(1) as u64,
+                cadastro_id: r.get::<_, i64>(2) as u64,
+                titulo: r.get(3),
+                valor_estimado: r.get(4),
+                estagio: EstagioFunil::from_str_db(&est_str),
+                interacoes: Vec::new(),
+            }
+        })
+        .collect())
+}
+
+/// Insere um caixa PDV no PostgreSQL e retorna o ID gerado.
+pub fn inserir_caixa_pdv(
+    client: &mut Client,
+    operador: &str,
+    saldo_inicial: f64,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO caixas_pdv (operador, saldo_inicial) VALUES ($1, $2) RETURNING id",
+        &[&operador, &saldo_inicial],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Atualiza o total de vendas e estado aberto/fechado de um caixa PDV no PostgreSQL.
+pub fn atualizar_caixa_pdv(
+    client: &mut Client,
+    caixa_id: i64,
+    total_vendas: f64,
+    aberto: bool,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "UPDATE caixas_pdv SET total_vendas = $1, aberto = $2 WHERE id = $3",
+        &[&total_vendas, &aberto, &caixa_id],
+    )?;
+    Ok(())
+}
+
+/// Lista caixas PDV cadastrados no PostgreSQL.
+pub fn listar_caixas_pdv(client: &mut Client) -> Result<Vec<CaixaPdv>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, operador, saldo_inicial, total_vendas, aberto FROM caixas_pdv ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| CaixaPdv {
+            id: r.get::<_, i64>(0) as u64,
+            operador: r.get(1),
+            saldo_inicial: r.get(2),
+            total_vendas: r.get(3),
+            aberto: r.get(4),
+        })
+        .collect())
+}
+
+/// Insere uma venda PDV no PostgreSQL e retorna o ID gerado.
+pub fn inserir_venda_pdv(
+    client: &mut Client,
+    caixa_id: i64,
+    forma_pagamento: &str,
+    total: f64,
+    valor_pago: f64,
+    troco: f64,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO vendas_pdv (caixa_id, forma_pagamento, total, valor_pago, troco) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        &[&caixa_id, &forma_pagamento, &total, &valor_pago, &troco],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Lista vendas PDV cadastradas no PostgreSQL.
+pub fn listar_vendas_pdv(client: &mut Client) -> Result<Vec<VendaPdv>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, caixa_id, forma_pagamento, total, valor_pago, troco FROM vendas_pdv ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let fp_str: String = r.get(2);
+            VendaPdv {
+                id: r.get::<_, i64>(0) as u64,
+                caixa_id: r.get::<_, i64>(1) as u64,
+                itens: Vec::new(),
+                forma_pagamento: FormaPagamento::from_str_db(&fp_str),
+                total: r.get(3),
+                valor_pago: r.get(4),
+                troco: r.get(5),
             }
         })
         .collect())

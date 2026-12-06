@@ -11,6 +11,24 @@ pub enum FormaPagamento {
     Pix,
 }
 
+impl FormaPagamento {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FormaPagamento::Dinheiro => "Dinheiro",
+            FormaPagamento::Cartao => "Cartao",
+            FormaPagamento::Pix => "Pix",
+        }
+    }
+
+    pub fn from_str_db(s: &str) -> Self {
+        match s {
+            "Cartao" => FormaPagamento::Cartao,
+            "Pix" => FormaPagamento::Pix,
+            _ => FormaPagamento::Dinheiro,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ItemPdv {
     pub produto_id: u64,
@@ -71,6 +89,9 @@ impl PdvService {
     }
 
     pub fn abrir_caixa(&mut self, operador: &str, saldo_inicial: f64) -> CaixaPdv {
+        if self.next_caixa_id == 0 {
+            self.next_caixa_id = 1;
+        }
         let id = self.next_caixa_id;
         self.next_caixa_id += 1;
         let caixa = CaixaPdv {
@@ -108,6 +129,9 @@ impl PdvService {
         let troco = (valor_pago - total).max(0.0);
         caixa.total_vendas += total;
 
+        if self.next_venda_id == 0 {
+            self.next_venda_id = 1;
+        }
         let id = self.next_venda_id;
         self.next_venda_id += 1;
         let venda = VendaPdv {
@@ -130,6 +154,15 @@ impl PdvService {
             .ok_or(PdvError::CaixaNaoEncontrado)?;
         caixa.aberto = false;
         Ok(caixa.clone())
+    }
+
+    pub fn sincronizar_ids(&mut self) {
+        if let Some(&max_c) = self.caixas.keys().max() {
+            self.next_caixa_id = self.next_caixa_id.max(max_c + 1);
+        }
+        if let Some(max_v) = self.vendas.iter().map(|v| v.id).max() {
+            self.next_venda_id = self.next_venda_id.max(max_v + 1);
+        }
     }
 }
 

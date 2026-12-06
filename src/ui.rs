@@ -7,19 +7,20 @@ use std::fs;
 
 use crate::auth::{AuthService, Role, Sessao};
 use crate::db::{
-    atualizar_ativo_cadastro, atualizar_ativo_produto, atualizar_cadastro, atualizar_empresa,
-    atualizar_produto, atualizar_saldo_conta, atualizar_status_duplicata,
-    atualizar_status_manifesto, atualizar_status_ordem_servico, atualizar_status_pedido,
-    conectar_e_migrar, inserir_almoxarifado, inserir_cadastro, inserir_cenario_financeiro,
-    inserir_conta_classificacao, inserir_duplicata, inserir_empresa, inserir_manifesto,
-    inserir_ordem_servico, inserir_pedido, inserir_produto, listar_almoxarifados,
-    listar_cadastros, listar_cenarios_financeiros, listar_contas_classificacao,
-    listar_duplicatas, listar_empresas, listar_manifestos, listar_ordens_servico, listar_pedidos,
-    listar_produtos, DbConfig,
+    atualizar_ativo_cadastro, atualizar_ativo_produto, atualizar_cadastro, atualizar_caixa_pdv,
+    atualizar_empresa, atualizar_estagio_crm, atualizar_produto, atualizar_saldo_conta,
+    atualizar_status_duplicata, atualizar_status_manifesto, atualizar_status_ordem_servico,
+    atualizar_status_pedido, conectar_e_migrar, inserir_almoxarifado, inserir_cadastro,
+    inserir_caixa_pdv, inserir_cenario_financeiro, inserir_conta_classificacao, inserir_duplicata,
+    inserir_empresa, inserir_manifesto, inserir_oportunidade_crm, inserir_ordem_servico,
+    inserir_pedido, inserir_produto, inserir_venda_pdv, listar_almoxarifados, listar_cadastros,
+    listar_caixas_pdv, listar_cenarios_financeiros, listar_contas_classificacao, listar_duplicatas,
+    listar_empresas, listar_manifestos, listar_oportunidades_crm, listar_ordens_servico,
+    listar_pedidos, listar_produtos, listar_vendas_pdv, DbConfig,
 };
 use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
 use crate::syscad::{formatar_documento, limpar_documento, PapelCadastro, SysCadService};
-use crate::syscrm::SysCrmService;
+use crate::syscrm::{EstagioFunil, SysCrmService};
 use crate::sysctb::SysCtbService;
 use crate::sysestq::{SysEstqService, TipoMovimentacaoEstoque, TipoOperacaoEstoque};
 use crate::sysfin::SysFinService;
@@ -192,10 +193,16 @@ pub struct ErpApp {
     trans_motorista: String,
 
     // SysCrm
+    crm_drawer_aberto: bool,
+    crm_filtro: String,
+    crm_cad_id: String,
     crm_titulo: String,
     crm_valor: String,
 
     // PDV
+    pdv_drawer_aberto: bool,
+    pdv_caixa_id: String,
+    pdv_forma: FormaPagamento,
     pdv_desc: String,
     pdv_preco: String,
     pdv_pago: String,
@@ -209,7 +216,7 @@ impl Default for ErpApp {
             .ok()
             .and_then(|s| serde_json::from_str::<PersistenciaDados>(&s).ok());
 
-        let (mut syscad, mut sysestq, mut sysped, mut sysfin, mut syssrv, mut sysctb, mut systrans, syscrm, pdv) = match dados {
+        let (mut syscad, mut sysestq, mut sysped, mut sysfin, mut syssrv, mut sysctb, mut systrans, mut syscrm, mut pdv) = match dados {
             Some(d) => (d.syscad, d.sysestq, d.sysped, d.sysfin, d.syssrv, d.sysctb, d.systrans, d.syscrm, d.pdv),
             None => (
                 SysCadService::new(),
@@ -298,6 +305,24 @@ impl Default for ErpApp {
                     systrans.manifestos.insert(m.id, m);
                 }
             }
+            if let Ok(oportunidades) = listar_oportunidades_crm(client) {
+                for mut op in oportunidades {
+                    if let Some(local) = syscrm.oportunidades.get(&op.id) {
+                        op.interacoes = local.interacoes.clone();
+                    }
+                    syscrm.oportunidades.insert(op.id, op);
+                }
+            }
+            if let Ok(caixas) = listar_caixas_pdv(client) {
+                for c in caixas {
+                    pdv.caixas.insert(c.id, c);
+                }
+            }
+            if let Ok(vendas) = listar_vendas_pdv(client) {
+                if !vendas.is_empty() {
+                    pdv.vendas = vendas;
+                }
+            }
             syscad.sincronizar_ids();
             sysestq.sincronizar_ids();
             sysped.sincronizar_ids();
@@ -305,6 +330,8 @@ impl Default for ErpApp {
             syssrv.sincronizar_ids();
             sysctb.sincronizar_ids();
             systrans.sincronizar_ids();
+            syscrm.sincronizar_ids();
+            pdv.sincronizar_ids();
         }
 
         Self {
@@ -405,8 +432,14 @@ impl Default for ErpApp {
             trans_tipo: TipoManifesto::Rodoviario,
             trans_placa: String::new(),
             trans_motorista: String::new(),
+            crm_drawer_aberto: false,
+            crm_filtro: String::new(),
+            crm_cad_id: "1".to_string(),
             crm_titulo: String::new(),
             crm_valor: "1000.00".to_string(),
+            pdv_drawer_aberto: false,
+            pdv_caixa_id: "1".to_string(),
+            pdv_forma: FormaPagamento::Dinheiro,
             pdv_desc: String::new(),
             pdv_preco: "10.00".to_string(),
             pdv_pago: "20.00".to_string(),
@@ -1474,91 +1507,156 @@ impl eframe::App for ErpApp {
                         });
                     }
                     Aba::SysCrm => {
-                        ui.heading("SysCrm — Funil de Oportunidades");
-                        ui.add_space(6.0);
-                        Self::card_frame().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Título:");
-                                ui.text_edit_singleline(&mut self.crm_titulo);
-                                ui.label("Valor:");
-                                ui.add(egui::TextEdit::singleline(&mut self.crm_valor).desired_width(80.0));
-                                if ui.add(egui::Button::new("Nova Oportunidade").fill(ACCENT)).clicked() {
-                                    let val = self.crm_valor.parse::<f64>().unwrap_or(0.0);
-                                    match self.syscrm.criar_oportunidade(1, 1, &self.crm_titulo, val) {
-                                        Ok(op) => {
-                                            self.mensagem_status = format!("Oportunidade #{} criada.", op.id);
-                                            self.crm_titulo.clear();
-                                            self.salvar_dados();
-                                        }
-                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
-                                    }
+                        ui.horizontal(|ui| {
+                            ui.heading("SysCrm — Funil de Oportunidades");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(egui::Button::new("+ Nova Oportunidade").fill(ACCENT)).clicked() {
+                                    self.crm_titulo.clear();
+                                    self.crm_valor = "1000.00".to_string();
+                                    self.crm_drawer_aberto = true;
                                 }
                             });
                         });
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         Self::card_frame().show(ui, |ui| {
-                            egui::Grid::new("grid_syscrm").striped(true).num_columns(4).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Buscar:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.crm_filtro)
+                                        .hint_text("ID, cadastro ou título...")
+                                        .desired_width(260.0),
+                                );
+                            });
+                            ui.separator();
+                            let filtro = self.crm_filtro.to_lowercase();
+                            let mut ops_ord: Vec<_> = self.syscrm.oportunidades.values().cloned().collect();
+                            ops_ord.sort_by_key(|o| o.id);
+                            let mut mover: Option<(u64, EstagioFunil)> = None;
+                            egui::Grid::new("grid_syscrm").striped(true).num_columns(6).show(ui, |ui| {
                                 ui.strong("ID");
+                                ui.strong("Cad");
                                 ui.strong("Título");
                                 ui.strong("Valor");
                                 ui.strong("Estágio");
+                                ui.strong("Ações");
                                 ui.end_row();
-                                for op in self.syscrm.oportunidades.values() {
+                                for op in ops_ord {
+                                    if !filtro.is_empty()
+                                        && !op.id.to_string().contains(&filtro)
+                                        && !op.cadastro_id.to_string().contains(&filtro)
+                                        && !op.titulo.to_lowercase().contains(&filtro)
+                                    {
+                                        continue;
+                                    }
                                     ui.label(format!("#{}", op.id));
+                                    ui.label(format!("#{}", op.cadastro_id));
                                     ui.label(&op.titulo);
                                     ui.label(format!("R$ {:.2}", op.valor_estimado));
-                                    ui.label(format!("{:?}", op.estagio));
+                                    ui.label(op.estagio.as_str());
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Proposta").clicked() {
+                                            mover = Some((op.id, EstagioFunil::Proposta));
+                                        }
+                                        if ui.button("Ganho").clicked() {
+                                            mover = Some((op.id, EstagioFunil::Ganho));
+                                        }
+                                        if ui.button("Perdido").clicked() {
+                                            mover = Some((op.id, EstagioFunil::Perdido));
+                                        }
+                                    });
                                     ui.end_row();
                                 }
                             });
+                            if let Some((id, estagio)) = mover {
+                                match self.syscrm.mover_estagio(id, estagio) {
+                                    Ok(()) => {
+                                        if let Some(client) = self.db_client.as_mut() {
+                                            let _ = atualizar_estagio_crm(client, id as i64, estagio.as_str());
+                                        }
+                                        self.mensagem_status = format!("Oportunidade #{} -> {}.", id, estagio.as_str());
+                                        self.salvar_dados();
+                                    }
+                                    Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                }
+                            }
                         });
                     }
                     Aba::Pdv => {
-                        ui.heading("PDV — Frente de Caixa");
-                        ui.add_space(6.0);
-                        Self::card_frame().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.add(egui::Button::new("Abrir Caixa #1").fill(ACCENT)).clicked() {
+                        ui.horizontal(|ui| {
+                            ui.heading("PDV — Frente de Caixa");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(egui::Button::new("+ Nova Venda").fill(ACCENT)).clicked() {
+                                    self.pdv_desc.clear();
+                                    self.pdv_drawer_aberto = true;
+                                }
+                                if ui.button("Abrir Caixa").clicked() {
                                     let op = self.sessao.as_ref().map(|s| s.login.as_str()).unwrap_or("admin");
                                     let c = self.pdv.abrir_caixa(op, 100.0);
+                                    self.pdv_caixa_id = c.id.to_string();
+                                    if let Some(client) = self.db_client.as_mut() {
+                                        let _ = inserir_caixa_pdv(client, op, c.saldo_inicial);
+                                    }
                                     self.mensagem_status = format!("Caixa #{} aberto.", c.id);
                                     self.salvar_dados();
                                 }
-                                ui.label("Item:");
-                                ui.text_edit_singleline(&mut self.pdv_desc);
-                                ui.label("Preço:");
-                                ui.add(egui::TextEdit::singleline(&mut self.pdv_preco).desired_width(60.0));
-                                ui.label("Pago:");
-                                ui.add(egui::TextEdit::singleline(&mut self.pdv_pago).desired_width(60.0));
-                                if ui.add(egui::Button::new("Vender").fill(ACCENT)).clicked() {
-                                    let preco = self.pdv_preco.parse::<f64>().unwrap_or(0.0);
-                                    let pago = self.pdv_pago.parse::<f64>().unwrap_or(0.0);
-                                    match self.pdv.registrar_venda(
-                                        1,
-                                        vec![ItemPdv { produto_id: 1, descricao: self.pdv_desc.clone(), quantidade: 1.0, preco_unitario: preco }],
-                                        FormaPagamento::Dinheiro,
-                                        pago,
-                                    ) {
-                                        Ok(v) => {
-                                            self.mensagem_status = format!("Venda #{} (Troco: R$ {:.2}).", v.id, v.troco);
-                                            self.pdv_desc.clear();
-                                            self.salvar_dados();
-                                        }
-                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                            });
+                        });
+                        ui.add_space(8.0);
+                        Self::card_frame().show(ui, |ui| {
+                            ui.strong("Caixas");
+                            ui.separator();
+                            let mut caixas_ord: Vec<_> = self.pdv.caixas.values().cloned().collect();
+                            caixas_ord.sort_by_key(|c| c.id);
+                            let mut fechar_id: Option<u64> = None;
+                            egui::Grid::new("grid_caixas_pdv").striped(true).num_columns(5).show(ui, |ui| {
+                                ui.strong("Caixa");
+                                ui.strong("Operador");
+                                ui.strong("Total Vendas");
+                                ui.strong("Status");
+                                ui.strong("Ação");
+                                ui.end_row();
+                                for c in caixas_ord {
+                                    ui.label(format!("#{}", c.id));
+                                    ui.label(&c.operador);
+                                    ui.label(format!("R$ {:.2}", c.total_vendas));
+                                    ui.label(if c.aberto { "Aberto" } else { "Fechado" });
+                                    if c.aberto && ui.button("Fechar Caixa").clicked() {
+                                        fechar_id = Some(c.id);
                                     }
+                                    ui.end_row();
                                 }
                             });
+                            if let Some(id) = fechar_id {
+                                match self.pdv.fechar_caixa(id) {
+                                    Ok(c) => {
+                                        if let Some(client) = self.db_client.as_mut() {
+                                            let _ = atualizar_caixa_pdv(client, id as i64, c.total_vendas, false);
+                                        }
+                                        self.mensagem_status = format!("Caixa #{} fechado.", id);
+                                        self.salvar_dados();
+                                    }
+                                    Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                }
+                            }
                         });
                         ui.add_space(10.0);
                         Self::card_frame().show(ui, |ui| {
-                            egui::Grid::new("grid_pdv").striped(true).num_columns(4).show(ui, |ui| {
+                            ui.strong("Vendas Registradas");
+                            ui.separator();
+                            let mut vendas_ord = self.pdv.vendas.clone();
+                            vendas_ord.sort_by_key(|v| v.id);
+                            egui::Grid::new("grid_pdv").striped(true).num_columns(6).show(ui, |ui| {
                                 ui.strong("Venda");
+                                ui.strong("Caixa");
+                                ui.strong("Pagamento");
                                 ui.strong("Total");
                                 ui.strong("Pago");
                                 ui.strong("Troco");
                                 ui.end_row();
-                                for v in &self.pdv.vendas {
+                                for v in vendas_ord {
                                     ui.label(format!("#{}", v.id));
+                                    ui.label(format!("#{}", v.caixa_id));
+                                    ui.label(v.forma_pagamento.as_str());
                                     ui.label(format!("R$ {:.2}", v.total));
                                     ui.label(format!("R$ {:.2}", v.valor_pago));
                                     ui.label(format!("R$ {:.2}", v.troco));
@@ -1610,7 +1708,9 @@ impl eframe::App for ErpApp {
             || (self.aba_ativa == Aba::SysFin && self.fin_drawer_aberto)
             || (self.aba_ativa == Aba::SysSrv && self.os_drawer_aberto)
             || (self.aba_ativa == Aba::SysCtb && self.ctb_drawer_aberto)
-            || (self.aba_ativa == Aba::SysTrans && self.trans_drawer_aberto);
+            || (self.aba_ativa == Aba::SysTrans && self.trans_drawer_aberto)
+            || (self.aba_ativa == Aba::SysCrm && self.crm_drawer_aberto)
+            || (self.aba_ativa == Aba::Pdv && self.pdv_drawer_aberto);
         if drawer_aberto {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.emp_drawer_aberto = false;
@@ -1621,6 +1721,8 @@ impl eframe::App for ErpApp {
                 self.os_drawer_aberto = false;
                 self.ctb_drawer_aberto = false;
                 self.trans_drawer_aberto = false;
+                self.crm_drawer_aberto = false;
+                self.pdv_drawer_aberto = false;
                 self.emp_edit_id = None;
                 self.cad_edit_id = None;
                 self.prod_edit_id = None;
@@ -1642,6 +1744,8 @@ impl eframe::App for ErpApp {
                         self.os_drawer_aberto = false;
                         self.ctb_drawer_aberto = false;
                         self.trans_drawer_aberto = false;
+                        self.crm_drawer_aberto = false;
+                        self.pdv_drawer_aberto = false;
                         self.emp_edit_id = None;
                         self.cad_edit_id = None;
                         self.prod_edit_id = None;
@@ -2495,6 +2599,153 @@ impl eframe::App for ErpApp {
                                 }
                                 if ui.button("Fechar").clicked() {
                                     self.trans_drawer_aberto = false;
+                                }
+                            });
+                        });
+                });
+        }
+
+        // SlideOver direito para SysCrm (Nova Oportunidade)
+        if self.aba_ativa == Aba::SysCrm && self.crm_drawer_aberto {
+            let screen = ctx.screen_rect();
+            let width = 360.0;
+            egui::Area::new(egui::Id::new("slideover_crm"))
+                .fixed_pos(egui::pos2(screen.max.x - width, screen.min.y))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(BG_PANEL)
+                        .inner_margin(egui::Margin::same(20.0))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 69)))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(width - 40.0, screen.height() - 40.0));
+                            ui.set_max_width(width - 40.0);
+                            ui.heading("Nova Oportunidade");
+                            ui.separator();
+                            ui.add_space(8.0);
+                            ui.label("Cadastro ID:");
+                            ui.add(egui::TextEdit::singleline(&mut self.crm_cad_id).desired_width(ui.available_width()));
+                            ui.label("Título:");
+                            ui.add(egui::TextEdit::singleline(&mut self.crm_titulo).hint_text("Ex: Implantação ERP").desired_width(ui.available_width()));
+                            ui.label("Valor Estimado:");
+                            ui.add(egui::TextEdit::singleline(&mut self.crm_valor).desired_width(ui.available_width()));
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(egui::Button::new("Salvar").fill(ACCENT)).clicked() {
+                                    if self.crm_titulo.trim().is_empty() {
+                                        self.mensagem_status = "Preencha o Título da oportunidade.".to_string();
+                                    } else {
+                                        let cid = self.crm_cad_id.parse::<u64>().unwrap_or(1);
+                                        let val = self.crm_valor.parse::<f64>().unwrap_or(-1.0);
+                                        match self.syscrm.criar_oportunidade(1, cid, self.crm_titulo.trim(), val) {
+                                            Ok(op) => {
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    let _ = inserir_oportunidade_crm(
+                                                        client,
+                                                        1,
+                                                        cid as i64,
+                                                        &op.titulo,
+                                                        op.valor_estimado,
+                                                        op.estagio.as_str(),
+                                                    );
+                                                }
+                                                self.mensagem_status = format!("Oportunidade #{} criada.", op.id);
+                                                self.crm_drawer_aberto = false;
+                                                self.salvar_dados();
+                                            }
+                                            Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                        }
+                                    }
+                                }
+                                if ui.button("Fechar").clicked() {
+                                    self.crm_drawer_aberto = false;
+                                }
+                            });
+                        });
+                });
+        }
+
+        // SlideOver direito para PDV (Nova Venda)
+        if self.aba_ativa == Aba::Pdv && self.pdv_drawer_aberto {
+            let screen = ctx.screen_rect();
+            let width = 360.0;
+            egui::Area::new(egui::Id::new("slideover_pdv"))
+                .fixed_pos(egui::pos2(screen.max.x - width, screen.min.y))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(BG_PANEL)
+                        .inner_margin(egui::Margin::same(20.0))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 69)))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(width - 40.0, screen.height() - 40.0));
+                            ui.set_max_width(width - 40.0);
+                            ui.heading("Nova Venda PDV");
+                            ui.separator();
+                            ui.add_space(8.0);
+                            ui.label("Caixa ID:");
+                            ui.add(egui::TextEdit::singleline(&mut self.pdv_caixa_id).desired_width(ui.available_width()));
+                            ui.label("Forma de Pagamento:");
+                            egui::ComboBox::from_id_salt("pdv_forma_cb")
+                                .selected_text(self.pdv_forma.as_str())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.pdv_forma, FormaPagamento::Dinheiro, "Dinheiro");
+                                    ui.selectable_value(&mut self.pdv_forma, FormaPagamento::Cartao, "Cartao");
+                                    ui.selectable_value(&mut self.pdv_forma, FormaPagamento::Pix, "Pix");
+                                });
+                            ui.label("Item:");
+                            ui.add(egui::TextEdit::singleline(&mut self.pdv_desc).hint_text("Descrição do item").desired_width(ui.available_width()));
+                            ui.horizontal(|ui| {
+                                ui.label("Preço:");
+                                ui.add(egui::TextEdit::singleline(&mut self.pdv_preco).desired_width(90.0));
+                                ui.label("Pago:");
+                                ui.add(egui::TextEdit::singleline(&mut self.pdv_pago).desired_width(90.0));
+                            });
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(egui::Button::new("Finalizar Venda").fill(ACCENT)).clicked() {
+                                    let caixa_id = self.pdv_caixa_id.parse::<u64>().unwrap_or(1);
+                                    let preco = self.pdv_preco.parse::<f64>().unwrap_or(0.0);
+                                    let pago = self.pdv_pago.parse::<f64>().unwrap_or(0.0);
+                                    let desc = if self.pdv_desc.trim().is_empty() {
+                                        "Item Balcão".to_string()
+                                    } else {
+                                        self.pdv_desc.trim().to_string()
+                                    };
+                                    match self.pdv.registrar_venda(
+                                        caixa_id,
+                                        vec![ItemPdv {
+                                            produto_id: 1,
+                                            descricao: desc,
+                                            quantidade: 1.0,
+                                            preco_unitario: preco,
+                                        }],
+                                        self.pdv_forma,
+                                        pago,
+                                    ) {
+                                        Ok(v) => {
+                                            let total_caixa = self.pdv.caixas.get(&caixa_id).map(|c| c.total_vendas).unwrap_or(v.total);
+                                            let aberto = self.pdv.caixas.get(&caixa_id).map(|c| c.aberto).unwrap_or(true);
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                let _ = inserir_venda_pdv(
+                                                    client,
+                                                    caixa_id as i64,
+                                                    v.forma_pagamento.as_str(),
+                                                    v.total,
+                                                    v.valor_pago,
+                                                    v.troco,
+                                                );
+                                                let _ = atualizar_caixa_pdv(client, caixa_id as i64, total_caixa, aberto);
+                                            }
+                                            self.mensagem_status = format!("Venda #{} concluída (Troco: R$ {:.2}).", v.id, v.troco);
+                                            self.pdv_drawer_aberto = false;
+                                            self.salvar_dados();
+                                        }
+                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                    }
+                                }
+                                if ui.button("Fechar").clicked() {
+                                    self.pdv_drawer_aberto = false;
                                 }
                             });
                         });
