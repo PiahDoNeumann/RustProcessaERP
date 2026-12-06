@@ -5,7 +5,7 @@ use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
 use std::fs;
 
-use crate::auth::{AuthService, Role, Sessao};
+use crate::auth::{AuthService, Role, Sessao, MODULOS_SISTEMA};
 use crate::db::{
     atualizar_ativo_cadastro, atualizar_ativo_operador, atualizar_ativo_produto,
     atualizar_cadastro, atualizar_caixa_pdv, atualizar_cotacao_aprovada, atualizar_empresa,
@@ -17,15 +17,17 @@ use crate::db::{
     inserir_cotacao_compra, inserir_duplicata, inserir_empresa, inserir_evento,
     inserir_item_ficha_tecnica, inserir_manifesto, inserir_ocorrencia_rodoviaria,
     inserir_operador, inserir_oportunidade_crm, inserir_ordem_producao, inserir_ordem_servico,
-    inserir_pedido, inserir_produto, inserir_venda_pdv, listar_acabamentos, listar_almoxarifados,
-    listar_cadastros, listar_caixas_pdv, listar_cenarios_financeiros,
+    inserir_pedido, inserir_produto, inserir_venda_pdv, listar_acabamentos, listar_acessos,
+    listar_almoxarifados, listar_cadastros, listar_caixas_pdv, listar_cenarios_financeiros,
     listar_contas_classificacao, listar_cotacoes_compra, listar_duplicatas, listar_empresas,
     listar_eventos, listar_fichas_tecnicas, listar_manifestos, listar_ocorrencias_rodoviarias,
     listar_operadores, listar_oportunidades_crm, listar_ordens_producao, listar_ordens_servico,
-    listar_pedidos, listar_produtos, listar_vendas_pdv, DbConfig,
+    listar_pedidos, listar_produtos, listar_vendas_pdv, salvar_acesso, DbConfig,
 };
 use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
-use crate::syscad::{formatar_documento, limpar_documento, PapelCadastro, SysCadService};
+use crate::syscad::{
+    formatar_documento, limpar_documento, PapelCadastro, PermissoesPrograma, SysCadService,
+};
 use crate::syscrm::{EstagioFunil, SysCrmService};
 use crate::sysctb::SysCtbService;
 use crate::sysestq::{SysEstqService, TipoMovimentacaoEstoque, TipoOperacaoEstoque};
@@ -92,6 +94,24 @@ enum Aba {
     Pdv,
     SysExt,
     Atualizacoes,
+}
+
+impl Aba {
+    fn codigo_modulo(&self) -> Option<&'static str> {
+        match self {
+            Aba::SysCad => Some("SysCad"),
+            Aba::SysEstq => Some("SysEstq"),
+            Aba::SysPed => Some("SysPed"),
+            Aba::SysFin => Some("SysFin"),
+            Aba::SysSrv => Some("SysSrv"),
+            Aba::SysCtb => Some("SysCtb"),
+            Aba::SysTrans => Some("SysTrans"),
+            Aba::SysCrm => Some("SysCrm"),
+            Aba::Pdv => Some("Pdv"),
+            Aba::SysExt => Some("SysExt"),
+            Aba::Atualizacoes => None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -165,6 +185,7 @@ pub struct ErpApp {
     op_email: String,
     op_emp_padrao: String,
     op_lim_desc: String,
+    op_permissoes: Vec<(String, PermissoesPrograma)>,
     emp_razao: String,
     emp_fantasia: String,
     emp_cnpj: String,
@@ -326,6 +347,11 @@ impl Default for ErpApp {
             if let Ok(operadores) = listar_operadores(client) {
                 for op in operadores {
                     auth.carregar_usuario_db(op);
+                }
+            }
+            if let Ok(acessos) = listar_acessos(client) {
+                for (login, modulo, perm) in acessos {
+                    auth.carregar_permissao_db(&login, modulo, perm);
                 }
             }
             if let Ok(emps) = listar_empresas(client) {
@@ -494,6 +520,10 @@ impl Default for ErpApp {
             op_email: String::new(),
             op_emp_padrao: "1".to_string(),
             op_lim_desc: "0.0".to_string(),
+            op_permissoes: MODULOS_SISTEMA
+                .iter()
+                .map(|m| ((*m).to_string(), PermissoesPrograma::total()))
+                .collect(),
             emp_razao: String::new(),
             emp_fantasia: String::new(),
             emp_cnpj: String::new(),
@@ -656,6 +686,48 @@ impl ErpApp {
             .inner_margin(egui::Margin::same(16.0))
             .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 69)))
     }
+
+    fn pode_ver(&self, modulo: &str) -> bool {
+        self.sessao
+            .as_ref()
+            .map(|s| self.auth.pode_ver_modulo(&s.login, modulo))
+            .unwrap_or(false)
+    }
+
+    fn pode_ins(&self, modulo: &str) -> bool {
+        self.sessao
+            .as_ref()
+            .map(|s| self.auth.pode_inserir(&s.login, modulo))
+            .unwrap_or(false)
+    }
+
+    fn pode_upd(&self, modulo: &str) -> bool {
+        self.sessao
+            .as_ref()
+            .map(|s| self.auth.pode_alterar(&s.login, modulo))
+            .unwrap_or(false)
+    }
+
+    fn pode_del(&self, modulo: &str) -> bool {
+        self.sessao
+            .as_ref()
+            .map(|s| self.auth.pode_excluir(&s.login, modulo))
+            .unwrap_or(false)
+    }
+
+    fn carregar_permissoes_para_edicao(&mut self, login: Option<&str>) {
+        self.op_permissoes = MODULOS_SISTEMA
+            .iter()
+            .map(|m| {
+                let perm = login
+                    .and_then(|l| self.auth.usuarios().get(l))
+                    .and_then(|u| u.permissoes.get(*m))
+                    .cloned()
+                    .unwrap_or_else(PermissoesPrograma::total);
+                ((*m).to_string(), perm)
+            })
+            .collect();
+    }
 }
 
 impl eframe::App for ErpApp {
@@ -762,7 +834,20 @@ impl eframe::App for ErpApp {
                     (Aba::SysExt, "Complementares (SysExt)"),
                     (Aba::Atualizacoes, "Atualizações"),
                 ];
-                for (aba, label) in nav {
+                let nav_visiveis: Vec<(Aba, &str)> = nav
+                    .into_iter()
+                    .filter(|(aba, _)| {
+                        aba.codigo_modulo()
+                            .map(|m| self.pode_ver(m))
+                            .unwrap_or(true)
+                    })
+                    .collect();
+                if !nav_visiveis.iter().any(|(a, _)| *a == self.aba_ativa) {
+                    if let Some((primeira, _)) = nav_visiveis.first() {
+                        self.aba_ativa = *primeira;
+                    }
+                }
+                for (aba, label) in nav_visiveis {
                     let selected = self.aba_ativa == aba;
                     let text = if selected {
                         RichText::new(label).strong().color(Color32::WHITE)
@@ -801,8 +886,9 @@ impl eframe::App for ErpApp {
                         ui.horizontal(|ui| {
                             ui.heading("SysMan + SysCad");
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let can_ins = self.pode_ins("SysCad");
                                 if self.syscad_subaba == 0 {
-                                    if ui.add(egui::Button::new("+ Novo Cadastro").fill(ACCENT)).clicked() {
+                                    if ui.add_enabled(can_ins, egui::Button::new("+ Novo Cadastro").fill(ACCENT)).clicked() {
                                         self.cad_edit_id = None;
                                         self.cad_nome.clear();
                                         self.cad_doc.clear();
@@ -818,7 +904,7 @@ impl eframe::App for ErpApp {
                                         self.cad_drawer_aberto = true;
                                     }
                                 } else if self.syscad_subaba == 1 {
-                                    if ui.add(egui::Button::new("+ Nova Empresa").fill(ACCENT)).clicked() {
+                                    if ui.add_enabled(can_ins, egui::Button::new("+ Nova Empresa").fill(ACCENT)).clicked() {
                                         self.emp_edit_id = None;
                                         self.emp_razao.clear();
                                         self.emp_fantasia.clear();
@@ -832,7 +918,7 @@ impl eframe::App for ErpApp {
                                         self.emp_fone.clear();
                                         self.emp_drawer_aberto = true;
                                     }
-                                } else if ui.add(egui::Button::new("+ Novo Operador").fill(ACCENT)).clicked() {
+                                } else if ui.add_enabled(can_ins, egui::Button::new("+ Novo Operador").fill(ACCENT)).clicked() {
                                     self.op_edit_login = None;
                                     self.op_login.clear();
                                     self.op_senha.clear();
@@ -840,6 +926,7 @@ impl eframe::App for ErpApp {
                                     self.op_email.clear();
                                     self.op_emp_padrao = "1".to_string();
                                     self.op_lim_desc = "0.0".to_string();
+                                    self.carregar_permissoes_para_edicao(None);
                                     self.op_drawer_aberto = true;
                                 }
                             });
@@ -863,6 +950,8 @@ impl eframe::App for ErpApp {
                                 cads_ord.sort_by_key(|c| c.id);
                                 let mut toggle_id: Option<(u64, bool)> = None;
                                 let mut editar_cad: Option<u64> = None;
+                                let can_upd = self.pode_upd("SysCad");
+                                let can_del = self.pode_del("SysCad");
                                 egui::Grid::new("grid_syscad").striped(true).num_columns(7).show(ui, |ui| {
                                     ui.strong("ID");
                                     ui.strong("Emp");
@@ -892,11 +981,12 @@ impl eframe::App for ErpApp {
                                         ui.label(papeis_lbl.join(", "));
                                         ui.label(if c.ativo { "Ativo" } else { "Inativo" });
                                         ui.horizontal(|ui| {
-                                            if ui.button("Editar").clicked() {
+                                            if ui.add_enabled(can_upd, egui::Button::new("Editar")).clicked() {
                                                 editar_cad = Some(c.id);
                                             }
                                             let btn_lbl = if c.ativo { "Inativar" } else { "Reativar" };
-                                            if ui.button(btn_lbl).clicked() {
+                                            let can_toggle = if c.ativo { can_del } else { can_upd };
+                                            if ui.add_enabled(can_toggle, egui::Button::new(btn_lbl)).clicked() {
                                                 toggle_id = Some((c.id, !c.ativo));
                                             }
                                         });
@@ -946,6 +1036,7 @@ impl eframe::App for ErpApp {
                                 let mut empresas_ord: Vec<_> = self.syscad.empresas.values().cloned().collect();
                                 empresas_ord.sort_by_key(|e| e.id);
                                 let mut editar_emp: Option<(u64, String, String)> = None;
+                                let can_upd = self.pode_upd("SysCad");
                                 egui::Grid::new("grid_empresas").striped(true).num_columns(4).show(ui, |ui| {
                                     ui.strong("ID");
                                     ui.strong("Razão Social");
@@ -956,7 +1047,7 @@ impl eframe::App for ErpApp {
                                         ui.label(format!("#{}", emp.id));
                                         ui.label(&emp.razao_social);
                                         ui.label(formatar_documento(&emp.cnpj, false));
-                                        if ui.button("Editar").clicked() {
+                                        if ui.add_enabled(can_upd, egui::Button::new("Editar")).clicked() {
                                             editar_emp = Some((emp.id, emp.razao_social.clone(), emp.cnpj.clone()));
                                         }
                                         ui.end_row();
@@ -995,6 +1086,8 @@ impl eframe::App for ErpApp {
                                 ops_ord.sort_by(|a, b| a.login.cmp(&b.login));
                                 let mut editar_op: Option<String> = None;
                                 let mut toggle_op: Option<(String, bool)> = None;
+                                let can_upd = self.pode_upd("SysCad");
+                                let can_del = self.pode_del("SysCad");
                                 egui::Grid::new("grid_operadores").striped(true).num_columns(7).show(ui, |ui| {
                                     ui.strong("Login");
                                     ui.strong("Perfil");
@@ -1018,11 +1111,12 @@ impl eframe::App for ErpApp {
                                         ui.label(format!("{:.1}%", op.limite_desconto));
                                         ui.label(if op.ativo { "Ativo" } else { "Inativo" });
                                         ui.horizontal(|ui| {
-                                            if ui.button("Editar").clicked() {
+                                            if ui.add_enabled(can_upd, egui::Button::new("Editar")).clicked() {
                                                 editar_op = Some(op.login.clone());
                                             }
                                             let lbl = if op.ativo { "Inativar" } else { "Reativar" };
-                                            if ui.button(lbl).clicked() {
+                                            let can_toggle = if op.ativo { can_del } else { can_upd };
+                                            if ui.add_enabled(can_toggle, egui::Button::new(lbl)).clicked() {
                                                 toggle_op = Some((op.login.clone(), !op.ativo));
                                             }
                                         });
@@ -1030,14 +1124,15 @@ impl eframe::App for ErpApp {
                                     }
                                 });
                                 if let Some(login) = editar_op {
-                                    if let Some(op) = self.auth.usuarios().get(&login) {
+                                    if let Some(op) = self.auth.usuarios().get(&login).cloned() {
                                         self.op_edit_login = Some(op.login.clone());
-                                        self.op_login = op.login.clone();
+                                        self.op_login = op.login;
                                         self.op_senha.clear();
-                                        self.op_role = op.role.clone();
-                                        self.op_email = op.email.clone();
+                                        self.op_role = op.role;
+                                        self.op_email = op.email;
                                         self.op_emp_padrao = op.empresa_padrao_id.to_string();
                                         self.op_lim_desc = format!("{:.1}", op.limite_desconto);
+                                        self.carregar_permissoes_para_edicao(Some(&login));
                                         self.op_drawer_aberto = true;
                                     }
                                 }
@@ -1087,7 +1182,12 @@ impl eframe::App for ErpApp {
                             ui.heading("SysEstq — Produtos e Estoques");
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if self.sysestq_subaba == 0
-                                    && ui.add(egui::Button::new("+ Novo Produto").fill(ACCENT)).clicked()
+                                    && ui
+                                        .add_enabled(
+                                            self.pode_ins("SysEstq"),
+                                            egui::Button::new("+ Novo Produto").fill(ACCENT),
+                                        )
+                                        .clicked()
                                 {
                                     self.prod_edit_id = None;
                                     self.prod_ref.clear();
@@ -1122,6 +1222,8 @@ impl eframe::App for ErpApp {
                                 prods_ord.sort_by_key(|p| p.id);
                                 let mut editar_prod: Option<u64> = None;
                                 let mut toggle_prod: Option<(u64, bool)> = None;
+                                let can_upd = self.pode_upd("SysEstq");
+                                let can_del = self.pode_del("SysEstq");
                                 egui::Grid::new("grid_produtos").striped(true).num_columns(6).show(ui, |ui| {
                                     ui.strong("ID");
                                     ui.strong("Referência");
@@ -1143,11 +1245,12 @@ impl eframe::App for ErpApp {
                                         ui.label(&p.unidade);
                                         ui.label(if p.ativo { "Ativo" } else { "Inativo" });
                                         ui.horizontal(|ui| {
-                                            if ui.button("Editar").clicked() {
+                                            if ui.add_enabled(can_upd, egui::Button::new("Editar")).clicked() {
                                                 editar_prod = Some(p.id);
                                             }
                                             let lbl = if p.ativo { "Inativar" } else { "Reativar" };
-                                            if ui.button(lbl).clicked() {
+                                            let can_toggle = if p.ativo { can_del } else { can_upd };
+                                            if ui.add_enabled(can_toggle, egui::Button::new(lbl)).clicked() {
                                                 toggle_prod = Some((p.id, !p.ativo));
                                             }
                                         });
@@ -1278,7 +1381,7 @@ impl eframe::App for ErpApp {
                         ui.horizontal(|ui| {
                             ui.heading("SysPed — Pedidos Comerciais");
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add(egui::Button::new("+ Novo Pedido").fill(ACCENT)).clicked() {
+                                if ui.add_enabled(self.pode_ins("SysPed"), egui::Button::new("+ Novo Pedido").fill(ACCENT)).clicked() {
                                     self.ped_num_extr.clear();
                                     self.ped_desc = "0.00".to_string();
                                     self.ped_entr_parc = false;
@@ -1301,6 +1404,7 @@ impl eframe::App for ErpApp {
                             let mut peds_ord: Vec<_> = self.sysped.pedidos.values().cloned().collect();
                             peds_ord.sort_by_key(|p| p.id);
                             let mut acao: Option<(u64, AcaoPedido)> = None;
+                            let can_del = self.pode_del("SysPed");
                             egui::Grid::new("grid_sysped").striped(true).num_columns(7).show(ui, |ui| {
                                 ui.strong("ID");
                                 ui.strong("Tipo");
@@ -1331,7 +1435,7 @@ impl eframe::App for ErpApp {
                                         if ui.button("Faturar").clicked() {
                                             acao = Some((p.id, AcaoPedido::Faturar));
                                         }
-                                        if ui.button("Cancelar").clicked() {
+                                        if ui.add_enabled(can_del, egui::Button::new("Cancelar")).clicked() {
                                             acao = Some((p.id, AcaoPedido::Cancelar));
                                         }
                                     });
@@ -1421,7 +1525,7 @@ impl eframe::App for ErpApp {
                         ui.horizontal(|ui| {
                             ui.heading("SysFat + SysBcCx — Duplicatas e Lançamentos");
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add(egui::Button::new("+ Nova Duplicata").fill(ACCENT)).clicked() {
+                                if ui.add_enabled(self.pode_ins("SysFin"), egui::Button::new("+ Nova Duplicata").fill(ACCENT)).clicked() {
                                     self.fin_num_bol.clear();
                                     self.fin_dta_venc.clear();
                                     self.fin_drawer_aberto = true;
@@ -1443,6 +1547,7 @@ impl eframe::App for ErpApp {
                             let mut dups_ord: Vec<_> = self.sysfin.duplicatas.values().cloned().collect();
                             dups_ord.sort_by_key(|d| d.id);
                             let mut acao: Option<(u64, AcaoDup)> = None;
+                            let can_del = self.pode_del("SysFin");
                             egui::Grid::new("grid_sysfin").striped(true).num_columns(7).show(ui, |ui| {
                                 ui.strong("ID");
                                 ui.strong("Pedido");
@@ -1470,7 +1575,7 @@ impl eframe::App for ErpApp {
                                         if ui.button("Baixar").clicked() {
                                             acao = Some((d.id, AcaoDup::Baixar));
                                         }
-                                        if ui.button("Cancelar").clicked() {
+                                        if ui.add_enabled(can_del, egui::Button::new("Cancelar")).clicked() {
                                             acao = Some((d.id, AcaoDup::Cancelar));
                                         }
                                     });
@@ -1507,7 +1612,7 @@ impl eframe::App for ErpApp {
                         ui.horizontal(|ui| {
                             ui.heading("SysSrv — Ordens de Serviço");
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add(egui::Button::new("+ Nova OS").fill(ACCENT)).clicked() {
+                                if ui.add_enabled(self.pode_ins("SysSrv"), egui::Button::new("+ Nova OS").fill(ACCENT)).clicked() {
                                     self.os_desc.clear();
                                     self.os_dta_ini.clear();
                                     self.os_dta_fim.clear();
@@ -1591,7 +1696,7 @@ impl eframe::App for ErpApp {
                             ui.heading("SysCtb — Classificação e Cenários");
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let lbl = if self.sysctb_subaba == 0 { "+ Nova Conta" } else { "+ Novo Cenário" };
-                                if ui.add(egui::Button::new(lbl).fill(ACCENT)).clicked() {
+                                if ui.add_enabled(self.pode_ins("SysCtb"), egui::Button::new(lbl).fill(ACCENT)).clicked() {
                                     self.ctb_pai_id.clear();
                                     self.ctb_codigo.clear();
                                     self.ctb_desc.clear();
@@ -1700,7 +1805,7 @@ impl eframe::App for ErpApp {
                         ui.horizontal(|ui| {
                             ui.heading("SysTrans — Manifestos de Transporte");
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add(egui::Button::new("+ Novo Manifesto").fill(ACCENT)).clicked() {
+                                if ui.add_enabled(self.pode_ins("SysTrans"), egui::Button::new("+ Novo Manifesto").fill(ACCENT)).clicked() {
                                     self.trans_placa.clear();
                                     self.trans_motorista.clear();
                                     self.trans_tipo = TipoManifesto::Rodoviario;
@@ -1723,6 +1828,7 @@ impl eframe::App for ErpApp {
                             let mut man_ord: Vec<_> = self.systrans.manifestos.values().cloned().collect();
                             man_ord.sort_by_key(|m| m.id);
                             let mut acao: Option<(u64, AcaoManifesto)> = None;
+                            let can_del = self.pode_del("SysTrans");
                             egui::Grid::new("grid_systrans").striped(true).num_columns(6).show(ui, |ui| {
                                 ui.strong("ID");
                                 ui.strong("Tipo");
@@ -1754,7 +1860,7 @@ impl eframe::App for ErpApp {
                                         if ui.button("Entregar").clicked() {
                                             acao = Some((m.id, AcaoManifesto::Entregar));
                                         }
-                                        if ui.button("Cancelar").clicked() {
+                                        if ui.add_enabled(can_del, egui::Button::new("Cancelar")).clicked() {
                                             acao = Some((m.id, AcaoManifesto::Cancelar));
                                         }
                                     });
@@ -1825,7 +1931,7 @@ impl eframe::App for ErpApp {
                         ui.horizontal(|ui| {
                             ui.heading("SysCrm — Funil de Oportunidades");
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add(egui::Button::new("+ Nova Oportunidade").fill(ACCENT)).clicked() {
+                                if ui.add_enabled(self.pode_ins("SysCrm"), egui::Button::new("+ Nova Oportunidade").fill(ACCENT)).clicked() {
                                     self.crm_titulo.clear();
                                     self.crm_valor = "1000.00".to_string();
                                     self.crm_drawer_aberto = true;
@@ -1900,11 +2006,12 @@ impl eframe::App for ErpApp {
                         ui.horizontal(|ui| {
                             ui.heading("PDV — Frente de Caixa");
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add(egui::Button::new("+ Nova Venda").fill(ACCENT)).clicked() {
+                                let can_ins = self.pode_ins("Pdv");
+                                if ui.add_enabled(can_ins, egui::Button::new("+ Nova Venda").fill(ACCENT)).clicked() {
                                     self.pdv_desc.clear();
                                     self.pdv_drawer_aberto = true;
                                 }
-                                if ui.button("Abrir Caixa").clicked() {
+                                if ui.add_enabled(can_ins, egui::Button::new("Abrir Caixa")).clicked() {
                                     let op = self.sessao.as_ref().map(|s| s.login.as_str()).unwrap_or("admin");
                                     let c = self.pdv.abrir_caixa(op, 100.0);
                                     let mut id_final = c.id;
@@ -2008,7 +2115,7 @@ impl eframe::App for ErpApp {
                                     4 => "+ Nova Peça",
                                     _ => "+ Novo Evento",
                                 };
-                                if ui.add(egui::Button::new(btn_label).fill(ACCENT)).clicked() {
+                                if ui.add_enabled(self.pode_ins("SysExt"), egui::Button::new(btn_label).fill(ACCENT)).clicked() {
                                     match self.sysext_subaba {
                                         0 => {
                                             self.ext_acab_desc.clear();
@@ -2662,7 +2769,7 @@ impl eframe::App for ErpApp {
         // SlideOver direito para Operador (SysMan / Order::Foreground acima do backdrop)
         if self.aba_ativa == Aba::SysCad && self.op_drawer_aberto {
             let screen = ctx.screen_rect();
-            let width = 360.0;
+            let width = 430.0;
             egui::Area::new(egui::Id::new("slideover_operador"))
                 .fixed_pos(egui::pos2(screen.max.x - width, screen.min.y))
                 .order(egui::Order::Foreground)
@@ -2728,6 +2835,42 @@ impl eframe::App for ErpApp {
                                             .desired_width(80.0),
                                     );
                                 });
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.strong("Matriz de Acessos (ACESSOS)");
+                                if self.op_role == Role::Admin {
+                                    ui.label(
+                                        RichText::new(
+                                            "Perfil ADMIN possui acesso total automático a todos os módulos.",
+                                        )
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
+                                    );
+                                } else {
+                                    egui::Grid::new("grid_op_acessos")
+                                        .striped(true)
+                                        .num_columns(7)
+                                        .show(ui, |ui| {
+                                            ui.strong("Módulo");
+                                            ui.strong("VIS");
+                                            ui.strong("BRW");
+                                            ui.strong("FND");
+                                            ui.strong("INS");
+                                            ui.strong("UPD");
+                                            ui.strong("DEL");
+                                            ui.end_row();
+                                            for (modulo, perm) in &mut self.op_permissoes {
+                                                ui.label(modulo.as_str());
+                                                ui.checkbox(&mut perm.flag_vis, "");
+                                                ui.checkbox(&mut perm.flag_brw, "");
+                                                ui.checkbox(&mut perm.flag_fnd, "");
+                                                ui.checkbox(&mut perm.flag_ins, "");
+                                                ui.checkbox(&mut perm.flag_upd, "");
+                                                ui.checkbox(&mut perm.flag_del, "");
+                                                ui.end_row();
+                                            }
+                                        });
+                                }
                             });
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
@@ -2761,10 +2904,27 @@ impl eframe::App for ErpApp {
                                             nova_senha,
                                         ) {
                                             Ok(u) => {
+                                                for (modulo, perm) in &self.op_permissoes {
+                                                    let _ = self.auth.definir_permissao(
+                                                        &u.login,
+                                                        modulo,
+                                                        perm.clone(),
+                                                    );
+                                                }
                                                 let mut db_err = None;
                                                 if let Some(client) = self.db_client.as_mut() {
                                                     if let Err(e) = inserir_operador(client, &u) {
                                                         db_err = Some(e.to_string());
+                                                    } else {
+                                                        for (modulo, perm) in &self.op_permissoes {
+                                                            if let Err(e) = salvar_acesso(
+                                                                client, &u.login, modulo, perm,
+                                                            ) {
+                                                                db_err.get_or_insert_with(|| {
+                                                                    e.to_string()
+                                                                });
+                                                            }
+                                                        }
                                                     }
                                                 }
                                                 self.mensagem_status = aplicar_aviso_db(
@@ -2789,10 +2949,27 @@ impl eframe::App for ErpApp {
                                             lim_desc,
                                         ) {
                                             Ok(u) => {
+                                                for (modulo, perm) in &self.op_permissoes {
+                                                    let _ = self.auth.definir_permissao(
+                                                        &u.login,
+                                                        modulo,
+                                                        perm.clone(),
+                                                    );
+                                                }
                                                 let mut db_err = None;
                                                 if let Some(client) = self.db_client.as_mut() {
                                                     if let Err(e) = inserir_operador(client, &u) {
                                                         db_err = Some(e.to_string());
+                                                    } else {
+                                                        for (modulo, perm) in &self.op_permissoes {
+                                                            if let Err(e) = salvar_acesso(
+                                                                client, &u.login, modulo, perm,
+                                                            ) {
+                                                                db_err.get_or_insert_with(|| {
+                                                                    e.to_string()
+                                                                });
+                                                            }
+                                                        }
                                                     }
                                                 }
                                                 self.mensagem_status = aplicar_aviso_db(

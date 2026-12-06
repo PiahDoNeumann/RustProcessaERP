@@ -2,7 +2,7 @@
 
 use crate::auth::{Role, Usuario};
 use crate::pdv::{CaixaPdv, FormaPagamento, VendaPdv};
-use crate::syscad::{CadastroUnificado, Empresa, PapelCadastro};
+use crate::syscad::{CadastroUnificado, Empresa, PapelCadastro, PermissoesPrograma};
 use crate::syscrm::{EstagioFunil, OportunidadeCrm};
 use crate::sysctb::{CenarioFinanceiro, ClassificacaoConta};
 use crate::sysestq::{Almoxarifado, ProdutoEstq};
@@ -27,6 +27,18 @@ CREATE TABLE IF NOT EXISTS operadores (
     empresa_padrao_id BIGINT NOT NULL DEFAULT 1,
     limite_desconto DOUBLE PRECISION NOT NULL DEFAULT 0,
     ativo BOOLEAN NOT NULL DEFAULT TRUE
+);
+
+CREATE TABLE IF NOT EXISTS acessos (
+    operador_login TEXT NOT NULL REFERENCES operadores(login) ON DELETE CASCADE,
+    modulo TEXT NOT NULL,
+    flag_vis BOOLEAN NOT NULL DEFAULT TRUE,
+    flag_brw BOOLEAN NOT NULL DEFAULT TRUE,
+    flag_fnd BOOLEAN NOT NULL DEFAULT TRUE,
+    flag_ins BOOLEAN NOT NULL DEFAULT TRUE,
+    flag_upd BOOLEAN NOT NULL DEFAULT TRUE,
+    flag_del BOOLEAN NOT NULL DEFAULT TRUE,
+    PRIMARY KEY (operador_login, modulo)
 );
 
 CREATE TABLE IF NOT EXISTS empresas (
@@ -1247,6 +1259,56 @@ pub fn listar_eventos(client: &mut Client) -> Result<Vec<Evento>, postgres::Erro
         .collect())
 }
 
+/// Salva ou atualiza uma entrada da matriz `ACESSOS` (`SysMan`) no PostgreSQL.
+pub fn salvar_acesso(
+    client: &mut Client,
+    operador_login: &str,
+    modulo: &str,
+    p: &PermissoesPrograma,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "INSERT INTO acessos (operador_login, modulo, flag_vis, flag_brw, flag_fnd, flag_ins, flag_upd, flag_del) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (operador_login, modulo) DO UPDATE SET flag_vis = EXCLUDED.flag_vis, flag_brw = EXCLUDED.flag_brw, flag_fnd = EXCLUDED.flag_fnd, flag_ins = EXCLUDED.flag_ins, flag_upd = EXCLUDED.flag_upd, flag_del = EXCLUDED.flag_del",
+        &[
+            &operador_login,
+            &modulo,
+            &p.flag_vis,
+            &p.flag_brw,
+            &p.flag_fnd,
+            &p.flag_ins,
+            &p.flag_upd,
+            &p.flag_del,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Lista toda a matriz `ACESSOS` persistida no PostgreSQL.
+pub fn listar_acessos(
+    client: &mut Client,
+) -> Result<Vec<(String, String, PermissoesPrograma)>, postgres::Error> {
+    let rows = client.query(
+        "SELECT operador_login, modulo, flag_vis, flag_brw, flag_fnd, flag_ins, flag_upd, flag_del FROM acessos ORDER BY operador_login, modulo",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.get(0),
+                r.get(1),
+                PermissoesPrograma {
+                    flag_vis: r.get(2),
+                    flag_brw: r.get(3),
+                    flag_fnd: r.get(4),
+                    flag_ins: r.get(5),
+                    flag_upd: r.get(6),
+                    flag_del: r.get(7),
+                },
+            )
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1254,6 +1316,7 @@ mod tests {
     #[test]
     fn schema_sql_contem_tabelas_principais() {
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS operadores"));
+        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS acessos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS empresas"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS cadastros"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS produtos"));

@@ -1,7 +1,14 @@
 //! Módulo de autenticação e controle de acesso (`SysMan` / `OPERADORES`).
 
+use crate::syscad::PermissoesPrograma;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+/// Módulos controlados pela matriz `ACESSOS` por operador.
+pub const MODULOS_SISTEMA: [&str; 10] = [
+    "SysCad", "SysEstq", "SysPed", "SysFin", "SysSrv",
+    "SysCtb", "SysTrans", "SysCrm", "Pdv", "SysExt",
+];
 
 fn default_empresa_padrao() -> u64 {
     1
@@ -50,6 +57,8 @@ pub struct Usuario {
     pub empresa_padrao_id: u64,
     #[serde(default)]
     pub limite_desconto: f64,
+    #[serde(default)]
+    pub permissoes: HashMap<String, PermissoesPrograma>,
     pub ativo: bool,
 }
 
@@ -74,6 +83,7 @@ impl Usuario {
             email,
             empresa_padrao_id,
             limite_desconto,
+            permissoes: HashMap::new(),
             ativo,
         }
     }
@@ -135,6 +145,7 @@ impl AuthService {
             email: email.trim().to_string(),
             empresa_padrao_id: empresa_padrao_id.max(1),
             limite_desconto: limite_desconto.clamp(0.0, 100.0),
+            permissoes: HashMap::new(),
             ativo: true,
         };
         self.usuarios.insert(login_limpo.to_string(), usuario.clone());
@@ -205,6 +216,75 @@ impl AuthService {
     /// Verifica se o login existe no cadastro em memória.
     pub fn contem_usuario(&self, login: &str) -> bool {
         self.usuarios.contains_key(login)
+    }
+
+    /// Retorna as permissões efetivas de um operador para determinado módulo.
+    pub fn permissoes_efetivas(&self, login: &str, modulo: &str) -> PermissoesPrograma {
+        let Some(user) = self.usuarios.get(login) else {
+            return PermissoesPrograma {
+                flag_brw: false,
+                flag_ins: false,
+                flag_upd: false,
+                flag_fnd: false,
+                flag_del: false,
+                flag_vis: false,
+            };
+        };
+        if !user.ativo {
+            return PermissoesPrograma {
+                flag_brw: false,
+                flag_ins: false,
+                flag_upd: false,
+                flag_fnd: false,
+                flag_del: false,
+                flag_vis: false,
+            };
+        }
+        if user.role == Role::Admin {
+            return PermissoesPrograma::total();
+        }
+        user.permissoes
+            .get(modulo)
+            .cloned()
+            .unwrap_or_else(PermissoesPrograma::total)
+    }
+
+    /// Define os flags da matriz `ACESSOS` para um operador e módulo.
+    pub fn definir_permissao(
+        &mut self,
+        login: &str,
+        modulo: &str,
+        perm: PermissoesPrograma,
+    ) -> Result<(), AuthError> {
+        let user = self
+            .usuarios
+            .get_mut(login)
+            .ok_or(AuthError::CredenciaisInvalidas)?;
+        user.permissoes.insert(modulo.to_string(), perm);
+        Ok(())
+    }
+
+    /// Carrega um registro da matriz `ACESSOS` recuperado do PostgreSQL.
+    pub fn carregar_permissao_db(&mut self, login: &str, modulo: String, perm: PermissoesPrograma) {
+        if let Some(user) = self.usuarios.get_mut(login) {
+            user.permissoes.insert(modulo, perm);
+        }
+    }
+
+    pub fn pode_ver_modulo(&self, login: &str, modulo: &str) -> bool {
+        self.permissoes_efetivas(login, modulo).flag_vis
+    }
+
+    pub fn pode_inserir(&self, login: &str, modulo: &str) -> bool {
+        self.permissoes_efetivas(login, modulo).flag_ins
+    }
+
+    pub fn pode_alterar(&self, login: &str, modulo: &str) -> bool {
+        self.permissoes_efetivas(login, modulo).flag_upd
+    }
+
+    pub fn pode_excluir(&self, login: &str, modulo: &str) -> bool {
+        self.permissoes_efetivas(login, modulo).flag_del
     }
 
     /// Autentica um usuário ativo com login e senha.
@@ -292,5 +372,50 @@ mod tests {
         let restaurado: AuthService = serde_json::from_str(&json).unwrap();
         assert!(restaurado.contem_usuario("maria"));
         assert!(restaurado.autenticar("maria", "5678").is_ok());
+    }
+
+    #[test]
+    fn matriz_acessos_controla_flags_por_modulo_e_admin_tem_acesso_total() {
+        let mut auth = AuthService::new();
+        auth.cadastrar_usuario("admin", "1234", Role::Admin).unwrap();
+        auth.cadastrar_usuario("op", "1234", Role::Operador).unwrap();
+
+        let restrito = PermissoesPrograma {
+            flag_vis: false,
+            flag_brw: true,
+            flag_fnd: true,
+            flag_ins: false,
+            flag_upd: false,
+            flag_del: false,
+        };
+        auth.definir_permissao("op", "SysFin", restrito.clone()).unwrap();
+        auth.definir_permissao("admin", "SysFin", restrito).unwrap();
+
+        assert!(!auth.pode_ver_modulo("op", "SysFin"));
+        assert!(!auth.pode_inserir("op", "SysFin"));
+        assert!(!auth.pode_alterar("op", "SysFin"));
+        assert!(!auth.pode_excluir("op", "SysFin"));
+        // Outro módulo sem restrição explícita permanece liberado
+        assert!(auth.pode_ver_modulo("op", "SysPed"));
+
+        // Admin sempre possui acesso total independente de matriz restritiva
+        assert!(auth.pode_ver_modulo("admin", "SysFin"));
+        assert!(auth.pode_inserir("admin", "SysFin"));
+        assert!(auth.pode_excluir("admin", "SysFin"));
+
+        // Operador inativo perde todas as permissões
+        auth.inativar_usuario("op").unwrap();
+        assert!(!auth.pode_ver_modulo("op", "SysPed"));
+        assert!(!auth.pode_inserir("op", "SysPed"));
+
+        let json = serde_json::to_string(&auth).unwrap();
+        let restaurado: AuthService = serde_json::from_str(&json).unwrap();
+        restaurado
+            .usuarios()
+            .get("op")
+            .unwrap()
+            .permissoes
+            .get("SysFin")
+            .unwrap();
     }
 }
