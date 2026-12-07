@@ -1,18 +1,20 @@
 //! Camada de persistência PostgreSQL para o RustProcessaERP.
 
 use crate::auth::{Role, Usuario};
-use crate::pdv::{CaixaPdv, FormaPagamento, VendaPdv};
+use crate::pdv::{CaixaPdv, FormaPagamento, ItemPdv, VendaPdv};
 use crate::syscad::{CadastroUnificado, Empresa, PapelCadastro, PermissoesPrograma};
-use crate::syscrm::{EstagioFunil, OportunidadeCrm};
+use crate::syscrm::{EstagioFunil, InteracaoCrm, OportunidadeCrm};
 use crate::sysctb::{CenarioFinanceiro, ClassificacaoConta};
-use crate::sysestq::{Almoxarifado, ProdutoEstq};
+use crate::sysestq::{Almoxarifado, ProdutoEstq, SaldoAlmoxarifado, SaldoGeralProduto};
 use crate::sysfin::{Duplicata, StatusDuplicata};
-use crate::sysped::{ItemPedidoComercial, ParcelaPedido, PedidoComercial, StatusPedido, TipoPedido};
+use crate::sysped::{
+    HistoricoPedido, ItemPedidoComercial, ParcelaPedido, PedidoComercial, StatusPedido, TipoPedido,
+};
 use crate::syssrv::{InsumoOS, OrdemServico, StatusOrdemServico, TipoInsumo};
 use crate::sysext::{
     Acabamento, CotacaoCompra, Evento, ItemFichaTecnica, OcorrenciaRodoviaria, OrdemProducao,
 };
-use crate::systrans::{Manifesto, StatusManifesto, TipoManifesto};
+use crate::systrans::{ConhecimentoTransporte, Manifesto, StatusManifesto, TipoManifesto};
 use postgres::{Client, NoTls};
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -117,6 +119,25 @@ CREATE TABLE IF NOT EXISTS produtos (
     ativo BOOLEAN NOT NULL DEFAULT TRUE
 );
 
+CREATE TABLE IF NOT EXISTS produtos_estoques (
+    produto_id BIGINT NOT NULL,
+    almoxarifado_id BIGINT NOT NULL,
+    fisico DOUBLE PRECISION NOT NULL DEFAULT 0,
+    reserva DOUBLE PRECISION NOT NULL DEFAULT 0,
+    garantia DOUBLE PRECISION NOT NULL DEFAULT 0,
+    quarentena DOUBLE PRECISION NOT NULL DEFAULT 0,
+    PRIMARY KEY (produto_id, almoxarifado_id)
+);
+
+CREATE TABLE IF NOT EXISTS produtos_custos (
+    produto_id BIGINT PRIMARY KEY,
+    fisico DOUBLE PRECISION NOT NULL DEFAULT 0,
+    reserva DOUBLE PRECISION NOT NULL DEFAULT 0,
+    garantia DOUBLE PRECISION NOT NULL DEFAULT 0,
+    quarentena DOUBLE PRECISION NOT NULL DEFAULT 0,
+    pedido_aberto DOUBLE PRECISION NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS pedidos (
     id BIGSERIAL PRIMARY KEY,
     empresa_id BIGINT NOT NULL REFERENCES empresas(id),
@@ -147,6 +168,13 @@ CREATE TABLE IF NOT EXISTS pedidos_parcelas (
     numero INT NOT NULL,
     valor DOUBLE PRECISION NOT NULL,
     dias_vencimento INT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pedidos_historicos (
+    id BIGSERIAL PRIMARY KEY,
+    pedido_id BIGINT NOT NULL REFERENCES pedidos(id) ON DELETE CASCADE,
+    evento TEXT NOT NULL,
+    operador TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS duplicatas (
@@ -211,6 +239,16 @@ CREATE TABLE IF NOT EXISTS manifestos (
     status TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS manifestos_conhecimentos (
+    id BIGSERIAL PRIMARY KEY,
+    manifesto_id BIGINT NOT NULL REFERENCES manifestos(id) ON DELETE CASCADE,
+    numero BIGINT NOT NULL,
+    pedido_id BIGINT NOT NULL,
+    destinatario_id BIGINT NOT NULL,
+    valor_frete DOUBLE PRECISION NOT NULL,
+    peso_kg DOUBLE PRECISION NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS oportunidades_crm (
     id BIGSERIAL PRIMARY KEY,
     empresa_id BIGINT NOT NULL REFERENCES empresas(id),
@@ -218,6 +256,13 @@ CREATE TABLE IF NOT EXISTS oportunidades_crm (
     titulo TEXT NOT NULL,
     valor_estimado DOUBLE PRECISION NOT NULL DEFAULT 0,
     estagio TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oportunidades_crm_interacoes (
+    id BIGSERIAL PRIMARY KEY,
+    oportunidade_id BIGINT NOT NULL REFERENCES oportunidades_crm(id) ON DELETE CASCADE,
+    operador TEXT NOT NULL,
+    resumo TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS caixas_pdv (
@@ -235,6 +280,15 @@ CREATE TABLE IF NOT EXISTS vendas_pdv (
     total DOUBLE PRECISION NOT NULL,
     valor_pago DOUBLE PRECISION NOT NULL,
     troco DOUBLE PRECISION NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vendas_pdv_itens (
+    id BIGSERIAL PRIMARY KEY,
+    venda_id BIGINT NOT NULL REFERENCES vendas_pdv(id) ON DELETE CASCADE,
+    produto_id BIGINT NOT NULL,
+    descricao TEXT NOT NULL,
+    quantidade DOUBLE PRECISION NOT NULL,
+    preco_unitario DOUBLE PRECISION NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS acabamentos (
@@ -654,10 +708,11 @@ pub fn listar_almoxarifados(client: &mut Client) -> Result<Vec<Almoxarifado>, po
         .collect())
 }
 
-/// Lista pedidos comerciais cadastrados no PostgreSQL com itens e parcelas hidratados.
+/// Lista pedidos comerciais cadastrados no PostgreSQL com itens, parcelas e histórico hidratados.
 pub fn listar_pedidos(client: &mut Client) -> Result<Vec<PedidoComercial>, postgres::Error> {
     let mut itens_map = listar_itens_pedidos(client)?;
     let mut parcelas_map = listar_parcelas_pedidos(client)?;
+    let mut historicos_map = listar_historicos_pedidos(client)?;
     let rows = client.query(
         "SELECT id, empresa_id, cadastro_id, tipo, status, total, numero_externo, prazos, entrega_parcial FROM pedidos ORDER BY id",
         &[],
@@ -681,7 +736,7 @@ pub fn listar_pedidos(client: &mut Client) -> Result<Vec<PedidoComercial>, postg
                 total_db: Some(total),
                 itens: itens_map.remove(&id).unwrap_or_default(),
                 parcelas: parcelas_map.remove(&id).unwrap_or_default(),
-                historico: Vec::new(),
+                historico: historicos_map.remove(&id).unwrap_or_default(),
             }
         })
         .collect())
@@ -848,8 +903,9 @@ pub fn atualizar_status_manifesto(
     Ok(())
 }
 
-/// Lista manifestos de transporte cadastrados no PostgreSQL.
+/// Lista manifestos de transporte cadastrados no PostgreSQL com conhecimentos hidratados.
 pub fn listar_manifestos(client: &mut Client) -> Result<Vec<Manifesto>, postgres::Error> {
+    let mut ctes_map = listar_conhecimentos_manifestos(client)?;
     let rows = client.query(
         "SELECT id, empresa_id, tipo, placa_veiculo, motorista, status FROM manifestos ORDER BY id",
         &[],
@@ -857,16 +913,17 @@ pub fn listar_manifestos(client: &mut Client) -> Result<Vec<Manifesto>, postgres
     Ok(rows
         .into_iter()
         .map(|r| {
+            let id = r.get::<_, i64>(0) as u64;
             let tipo_str: String = r.get(2);
             let status_str: String = r.get(5);
             Manifesto {
-                id: r.get::<_, i64>(0) as u64,
+                id,
                 empresa_id: r.get::<_, i64>(1) as u64,
                 tipo: TipoManifesto::from_str_db(&tipo_str),
                 placa_veiculo: r.get(3),
                 motorista: r.get(4),
                 status: StatusManifesto::from_str_db(&status_str),
-                conhecimentos: Vec::new(),
+                conhecimentos: ctes_map.remove(&id).unwrap_or_default(),
             }
         })
         .collect())
@@ -901,8 +958,9 @@ pub fn atualizar_estagio_crm(
     Ok(())
 }
 
-/// Lista oportunidades CRM cadastradas no PostgreSQL.
+/// Lista oportunidades CRM cadastradas no PostgreSQL com interações hidratadas.
 pub fn listar_oportunidades_crm(client: &mut Client) -> Result<Vec<OportunidadeCrm>, postgres::Error> {
+    let mut interacoes_map = listar_interacoes_crm(client)?;
     let rows = client.query(
         "SELECT id, empresa_id, cadastro_id, titulo, valor_estimado, estagio FROM oportunidades_crm ORDER BY id",
         &[],
@@ -910,15 +968,16 @@ pub fn listar_oportunidades_crm(client: &mut Client) -> Result<Vec<OportunidadeC
     Ok(rows
         .into_iter()
         .map(|r| {
+            let id = r.get::<_, i64>(0) as u64;
             let est_str: String = r.get(5);
             OportunidadeCrm {
-                id: r.get::<_, i64>(0) as u64,
+                id,
                 empresa_id: r.get::<_, i64>(1) as u64,
                 cadastro_id: r.get::<_, i64>(2) as u64,
                 titulo: r.get(3),
                 valor_estimado: r.get(4),
                 estagio: EstagioFunil::from_str_db(&est_str),
-                interacoes: Vec::new(),
+                interacoes: interacoes_map.remove(&id).unwrap_or_default(),
             }
         })
         .collect())
@@ -985,8 +1044,9 @@ pub fn inserir_venda_pdv(
     Ok(row.get(0))
 }
 
-/// Lista vendas PDV cadastradas no PostgreSQL.
+/// Lista vendas PDV cadastradas no PostgreSQL com itens hidratados.
 pub fn listar_vendas_pdv(client: &mut Client) -> Result<Vec<VendaPdv>, postgres::Error> {
+    let mut itens_map = listar_itens_vendas_pdv(client)?;
     let rows = client.query(
         "SELECT id, caixa_id, forma_pagamento, total, valor_pago, troco FROM vendas_pdv ORDER BY id",
         &[],
@@ -994,11 +1054,12 @@ pub fn listar_vendas_pdv(client: &mut Client) -> Result<Vec<VendaPdv>, postgres:
     Ok(rows
         .into_iter()
         .map(|r| {
+            let id = r.get::<_, i64>(0) as u64;
             let fp_str: String = r.get(2);
             VendaPdv {
-                id: r.get::<_, i64>(0) as u64,
+                id,
                 caixa_id: r.get::<_, i64>(1) as u64,
-                itens: Vec::new(),
+                itens: itens_map.remove(&id).unwrap_or_default(),
                 forma_pagamento: FormaPagamento::from_str_db(&fp_str),
                 total: r.get(3),
                 valor_pago: r.get(4),
@@ -1504,6 +1565,247 @@ pub fn listar_insumos_os(
     Ok(mapa)
 }
 
+/// Salva ou atualiza saldos por produto/almoxarifado (`PRODUTOS_ESTOQUES`) no PostgreSQL.
+pub fn salvar_saldo_almoxarifado(
+    client: &mut Client,
+    produto_id: i64,
+    almoxarifado_id: i64,
+    s: &SaldoAlmoxarifado,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "INSERT INTO produtos_estoques (produto_id, almoxarifado_id, fisico, reserva, garantia, quarentena) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (produto_id, almoxarifado_id) DO UPDATE SET fisico = EXCLUDED.fisico, reserva = EXCLUDED.reserva, garantia = EXCLUDED.garantia, quarentena = EXCLUDED.quarentena",
+        &[
+            &produto_id,
+            &almoxarifado_id,
+            &s.fisico,
+            &s.reserva,
+            &s.garantia,
+            &s.quarentena,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Lista saldos por produto e almoxarifado (`PRODUTOS_ESTOQUES`).
+pub fn listar_saldos_almoxarifado(
+    client: &mut Client,
+) -> Result<HashMap<(u64, u64), SaldoAlmoxarifado>, postgres::Error> {
+    let rows = client.query(
+        "SELECT produto_id, almoxarifado_id, fisico, reserva, garantia, quarentena FROM produtos_estoques",
+        &[],
+    )?;
+    let mut mapa = HashMap::new();
+    for r in rows {
+        let key = (r.get::<_, i64>(0) as u64, r.get::<_, i64>(1) as u64);
+        mapa.insert(
+            key,
+            SaldoAlmoxarifado {
+                fisico: r.get(2),
+                reserva: r.get(3),
+                garantia: r.get(4),
+                quarentena: r.get(5),
+            },
+        );
+    }
+    Ok(mapa)
+}
+
+/// Salva ou atualiza os 5 saldos gerais de produto (`PRODUTOS_CUSTOS`) no PostgreSQL.
+pub fn salvar_saldo_geral_produto(
+    client: &mut Client,
+    produto_id: i64,
+    s: &SaldoGeralProduto,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "INSERT INTO produtos_custos (produto_id, fisico, reserva, garantia, quarentena, pedido_aberto) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (produto_id) DO UPDATE SET fisico = EXCLUDED.fisico, reserva = EXCLUDED.reserva, garantia = EXCLUDED.garantia, quarentena = EXCLUDED.quarentena, pedido_aberto = EXCLUDED.pedido_aberto",
+        &[
+            &produto_id,
+            &s.fisico,
+            &s.reserva,
+            &s.garantia,
+            &s.quarentena,
+            &s.pedido_aberto,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Lista os 5 saldos gerais por produto (`PRODUTOS_CUSTOS`).
+pub fn listar_saldos_gerais_produto(
+    client: &mut Client,
+) -> Result<HashMap<u64, SaldoGeralProduto>, postgres::Error> {
+    let rows = client.query(
+        "SELECT produto_id, fisico, reserva, garantia, quarentena, pedido_aberto FROM produtos_custos",
+        &[],
+    )?;
+    let mut mapa = HashMap::new();
+    for r in rows {
+        mapa.insert(
+            r.get::<_, i64>(0) as u64,
+            SaldoGeralProduto {
+                fisico: r.get(1),
+                reserva: r.get(2),
+                garantia: r.get(3),
+                quarentena: r.get(4),
+                pedido_aberto: r.get(5),
+            },
+        );
+    }
+    Ok(mapa)
+}
+
+/// Insere um evento de histórico de pedido em `pedidos_historicos` e retorna o ID gerado.
+pub fn inserir_historico_pedido(
+    client: &mut Client,
+    pedido_id: i64,
+    evento: &str,
+    operador: &str,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO pedidos_historicos (pedido_id, evento, operador) VALUES ($1, $2, $3) RETURNING id",
+        &[&pedido_id, &evento, &operador],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Lista históricos de pedidos agrupados por `pedido_id`.
+pub fn listar_historicos_pedidos(
+    client: &mut Client,
+) -> Result<HashMap<u64, Vec<HistoricoPedido>>, postgres::Error> {
+    let rows = client.query(
+        "SELECT pedido_id, evento, operador FROM pedidos_historicos ORDER BY id",
+        &[],
+    )?;
+    let mut mapa: HashMap<u64, Vec<HistoricoPedido>> = HashMap::new();
+    for r in rows {
+        let pid = r.get::<_, i64>(0) as u64;
+        mapa.entry(pid).or_default().push(HistoricoPedido {
+            evento: r.get(1),
+            operador: r.get(2),
+        });
+    }
+    Ok(mapa)
+}
+
+/// Insere um conhecimento de transporte em `manifestos_conhecimentos` e retorna o ID gerado.
+pub fn inserir_conhecimento_manifesto(
+    client: &mut Client,
+    manifesto_id: i64,
+    cte: &ConhecimentoTransporte,
+) -> Result<i64, postgres::Error> {
+    let numero = cte.numero as i64;
+    let pedido_id = cte.pedido_id as i64;
+    let destinatario_id = cte.destinatario_id as i64;
+    let row = client.query_one(
+        "INSERT INTO manifestos_conhecimentos (manifesto_id, numero, pedido_id, destinatario_id, valor_frete, peso_kg) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+        &[
+            &manifesto_id,
+            &numero,
+            &pedido_id,
+            &destinatario_id,
+            &cte.valor_frete,
+            &cte.peso_kg,
+        ],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Lista conhecimentos de transporte agrupados por `manifesto_id`.
+pub fn listar_conhecimentos_manifestos(
+    client: &mut Client,
+) -> Result<HashMap<u64, Vec<ConhecimentoTransporte>>, postgres::Error> {
+    let rows = client.query(
+        "SELECT manifesto_id, numero, pedido_id, destinatario_id, valor_frete, peso_kg FROM manifestos_conhecimentos ORDER BY id",
+        &[],
+    )?;
+    let mut mapa: HashMap<u64, Vec<ConhecimentoTransporte>> = HashMap::new();
+    for r in rows {
+        let mid = r.get::<_, i64>(0) as u64;
+        mapa.entry(mid).or_default().push(ConhecimentoTransporte {
+            numero: r.get::<_, i64>(1) as u64,
+            pedido_id: r.get::<_, i64>(2) as u64,
+            destinatario_id: r.get::<_, i64>(3) as u64,
+            valor_frete: r.get(4),
+            peso_kg: r.get(5),
+        });
+    }
+    Ok(mapa)
+}
+
+/// Insere uma interação CRM em `oportunidades_crm_interacoes` e retorna o ID gerado.
+pub fn inserir_interacao_crm(
+    client: &mut Client,
+    oportunidade_id: i64,
+    operador: &str,
+    resumo: &str,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO oportunidades_crm_interacoes (oportunidade_id, operador, resumo) VALUES ($1, $2, $3) RETURNING id",
+        &[&oportunidade_id, &operador, &resumo],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Lista interações CRM agrupadas por `oportunidade_id`.
+pub fn listar_interacoes_crm(
+    client: &mut Client,
+) -> Result<HashMap<u64, Vec<InteracaoCrm>>, postgres::Error> {
+    let rows = client.query(
+        "SELECT oportunidade_id, operador, resumo FROM oportunidades_crm_interacoes ORDER BY id",
+        &[],
+    )?;
+    let mut mapa: HashMap<u64, Vec<InteracaoCrm>> = HashMap::new();
+    for r in rows {
+        let oid = r.get::<_, i64>(0) as u64;
+        mapa.entry(oid).or_default().push(InteracaoCrm {
+            operador: r.get(1),
+            resumo: r.get(2),
+        });
+    }
+    Ok(mapa)
+}
+
+/// Insere um item de venda PDV em `vendas_pdv_itens` e retorna o ID gerado.
+pub fn inserir_item_venda_pdv(
+    client: &mut Client,
+    venda_id: i64,
+    item: &ItemPdv,
+) -> Result<i64, postgres::Error> {
+    let produto_id = item.produto_id as i64;
+    let row = client.query_one(
+        "INSERT INTO vendas_pdv_itens (venda_id, produto_id, descricao, quantidade, preco_unitario) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        &[
+            &venda_id,
+            &produto_id,
+            &item.descricao,
+            &item.quantidade,
+            &item.preco_unitario,
+        ],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Lista itens de vendas PDV agrupados por `venda_id`.
+pub fn listar_itens_vendas_pdv(
+    client: &mut Client,
+) -> Result<HashMap<u64, Vec<ItemPdv>>, postgres::Error> {
+    let rows = client.query(
+        "SELECT venda_id, produto_id, descricao, quantidade, preco_unitario FROM vendas_pdv_itens ORDER BY id",
+        &[],
+    )?;
+    let mut mapa: HashMap<u64, Vec<ItemPdv>> = HashMap::new();
+    for r in rows {
+        let vid = r.get::<_, i64>(0) as u64;
+        mapa.entry(vid).or_default().push(ItemPdv {
+            produto_id: r.get::<_, i64>(1) as u64,
+            descricao: r.get(2),
+            quantidade: r.get(3),
+            preco_unitario: r.get(4),
+        });
+    }
+    Ok(mapa)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1516,11 +1818,17 @@ mod tests {
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS cadastros"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS cadastros_papeis"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS produtos"));
+        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS produtos_estoques"));
+        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS produtos_custos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS pedidos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS pedidos_itens"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS pedidos_parcelas"));
+        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS pedidos_historicos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS duplicatas"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS ordens_servico_insumos"));
+        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS manifestos_conhecimentos"));
+        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS oportunidades_crm_interacoes"));
+        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS vendas_pdv_itens"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS acabamentos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS cotacoes_compra"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS ordens_producao"));

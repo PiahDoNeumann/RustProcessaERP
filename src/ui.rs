@@ -13,9 +13,10 @@ use crate::db::{
     atualizar_produto, atualizar_saldo_conta, atualizar_status_duplicata,
     atualizar_status_manifesto, atualizar_status_ordem_servico, atualizar_status_pedido,
     conectar_e_migrar, inserir_acabamento, inserir_almoxarifado, inserir_cadastro,
-    inserir_caixa_pdv, inserir_cenario_financeiro, inserir_conta_classificacao,
-    inserir_cotacao_compra, inserir_duplicata, inserir_empresa, inserir_evento,
-    inserir_insumo_os, inserir_item_ficha_tecnica, inserir_item_pedido, inserir_manifesto,
+    inserir_caixa_pdv, inserir_cenario_financeiro, inserir_conhecimento_manifesto,
+    inserir_conta_classificacao, inserir_cotacao_compra, inserir_duplicata, inserir_empresa,
+    inserir_evento, inserir_historico_pedido, inserir_insumo_os, inserir_interacao_crm,
+    inserir_item_ficha_tecnica, inserir_item_pedido, inserir_item_venda_pdv, inserir_manifesto,
     inserir_ocorrencia_rodoviaria, inserir_operador, inserir_oportunidade_crm,
     inserir_ordem_producao, inserir_ordem_servico, inserir_parcela_pedido, inserir_pedido,
     inserir_produto, inserir_venda_pdv, listar_acabamentos, listar_acessos,
@@ -23,8 +24,9 @@ use crate::db::{
     listar_contas_classificacao, listar_cotacoes_compra, listar_duplicatas, listar_empresas,
     listar_eventos, listar_fichas_tecnicas, listar_manifestos, listar_ocorrencias_rodoviarias,
     listar_operadores, listar_oportunidades_crm, listar_ordens_producao, listar_ordens_servico,
-    listar_pedidos, listar_produtos, listar_vendas_pdv, salvar_acesso, salvar_papeis_cadastro,
-    DbConfig,
+    listar_pedidos, listar_produtos, listar_saldos_almoxarifado, listar_saldos_gerais_produto,
+    listar_vendas_pdv, salvar_acesso, salvar_papeis_cadastro, salvar_saldo_almoxarifado,
+    salvar_saldo_geral_produto, DbConfig,
 };
 use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
 use crate::syscad::{
@@ -384,6 +386,16 @@ impl Default for ErpApp {
                     sysestq.almoxarifados.insert(almox.id, almox);
                 }
             }
+            if let Ok(saldos_almox) = listar_saldos_almoxarifado(client) {
+                for (k, v) in saldos_almox {
+                    sysestq.saldos_almox.insert(k, v);
+                }
+            }
+            if let Ok(saldos_gerais) = listar_saldos_gerais_produto(client) {
+                for (k, v) in saldos_gerais {
+                    sysestq.saldos_gerais.insert(k, v);
+                }
+            }
             if let Ok(peds) = listar_pedidos(client) {
                 for mut ped in peds {
                     if let Some(local) = sysped.pedidos.get(&ped.id) {
@@ -393,7 +405,9 @@ impl Default for ErpApp {
                         if ped.parcelas.is_empty() {
                             ped.parcelas = local.parcelas.clone();
                         }
-                        ped.historico = local.historico.clone();
+                        if ped.historico.is_empty() {
+                            ped.historico = local.historico.clone();
+                        }
                     }
                     sysped.pedidos.insert(ped.id, ped);
                 }
@@ -426,16 +440,20 @@ impl Default for ErpApp {
             }
             if let Ok(manifestos) = listar_manifestos(client) {
                 for mut m in manifestos {
-                    if let Some(local) = systrans.manifestos.get(&m.id) {
-                        m.conhecimentos = local.conhecimentos.clone();
+                    if m.conhecimentos.is_empty() {
+                        if let Some(local) = systrans.manifestos.get(&m.id) {
+                            m.conhecimentos = local.conhecimentos.clone();
+                        }
                     }
                     systrans.manifestos.insert(m.id, m);
                 }
             }
             if let Ok(oportunidades) = listar_oportunidades_crm(client) {
                 for mut op in oportunidades {
-                    if let Some(local) = syscrm.oportunidades.get(&op.id) {
-                        op.interacoes = local.interacoes.clone();
+                    if op.interacoes.is_empty() {
+                        if let Some(local) = syscrm.oportunidades.get(&op.id) {
+                            op.interacoes = local.interacoes.clone();
+                        }
                     }
                     syscrm.oportunidades.insert(op.id, op);
                 }
@@ -1351,7 +1369,25 @@ impl eframe::App for ErpApp {
                                         };
                                         match self.sysestq.movimentar(pid, aid, qtd, &tipo) {
                                             Ok(()) => {
-                                                self.mensagem_status = "Movimentação registrada.".to_string();
+                                                let mut db_err = None;
+                                                let s_almox = self.sysestq.saldos_almox.get(&(pid, aid)).cloned();
+                                                let s_geral = self.sysestq.saldos_gerais.get(&pid).cloned();
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    if let Some(sa) = s_almox.as_ref() {
+                                                        if let Err(e) = salvar_saldo_almoxarifado(client, pid as i64, aid as i64, sa) {
+                                                            db_err = Some(e.to_string());
+                                                        }
+                                                    }
+                                                    if let Some(sg) = s_geral.as_ref() {
+                                                        if let Err(e) = salvar_saldo_geral_produto(client, pid as i64, sg) {
+                                                            db_err.get_or_insert_with(|| e.to_string());
+                                                        }
+                                                    }
+                                                }
+                                                self.mensagem_status = aplicar_aviso_db(
+                                                    "Movimentação registrada.".to_string(),
+                                                    db_err,
+                                                );
                                                 self.salvar_dados();
                                             }
                                             Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
@@ -1522,7 +1558,9 @@ impl eframe::App for ErpApp {
                                         let mut db_err = db_err_fat;
                                         if let Some(client) = self.db_client.as_mut() {
                                             if let Err(e) = atualizar_status_pedido(client, id as i64, novo_status) {
-                                                db_err = Some(e.to_string());
+                                                db_err.get_or_insert_with(|| e.to_string());
+                                            } else if let Err(e) = inserir_historico_pedido(client, id as i64, novo_status, op) {
+                                                db_err.get_or_insert_with(|| e.to_string());
                                             }
                                         }
                                         self.mensagem_status = aplicar_aviso_db(
@@ -1897,18 +1935,25 @@ impl eframe::App for ErpApp {
                                             .get(&id)
                                             .map(|m| m.conhecimentos.len() as u64 + 1)
                                             .unwrap_or(1);
-                                        match self.systrans.adicionar_conhecimento(
-                                            id,
-                                            ConhecimentoTransporte {
-                                                numero: num,
-                                                pedido_id: 1,
-                                                destinatario_id: 1,
-                                                valor_frete: 100.0,
-                                                peso_kg: 10.0,
-                                            },
-                                        ) {
+                                        let cte = ConhecimentoTransporte {
+                                            numero: num,
+                                            pedido_id: 1,
+                                            destinatario_id: 1,
+                                            valor_frete: 100.0,
+                                            peso_kg: 10.0,
+                                        };
+                                        match self.systrans.adicionar_conhecimento(id, cte.clone()) {
                                             Ok(()) => {
-                                                self.mensagem_status = format!("CTe #{} adicionado ao manifesto #{}.", num, id);
+                                                let mut db_err = None;
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    if let Err(e) = inserir_conhecimento_manifesto(client, id as i64, &cte) {
+                                                        db_err = Some(e.to_string());
+                                                    }
+                                                }
+                                                self.mensagem_status = aplicar_aviso_db(
+                                                    format!("CTe #{} adicionado ao manifesto #{}.", num, id),
+                                                    db_err,
+                                                );
                                                 self.salvar_dados();
                                             }
                                             Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
@@ -2012,10 +2057,21 @@ impl eframe::App for ErpApp {
                             if let Some((id, estagio)) = mover {
                                 match self.syscrm.mover_estagio(id, estagio) {
                                     Ok(()) => {
+                                        let op = self.sessao.as_ref().map(|s| s.login.as_str()).unwrap_or("admin");
+                                        let resumo = format!("Estágio alterado para {}", estagio.as_str());
+                                        let _ = self.syscrm.registrar_interacao(id, op, &resumo);
+                                        let mut db_err = None;
                                         if let Some(client) = self.db_client.as_mut() {
-                                            let _ = atualizar_estagio_crm(client, id as i64, estagio.as_str());
+                                            if let Err(e) = atualizar_estagio_crm(client, id as i64, estagio.as_str()) {
+                                                db_err = Some(e.to_string());
+                                            } else if let Err(e) = inserir_interacao_crm(client, id as i64, op, &resumo) {
+                                                db_err = Some(e.to_string());
+                                            }
                                         }
-                                        self.mensagem_status = format!("Oportunidade #{} -> {}.", id, estagio.as_str());
+                                        self.mensagem_status = aplicar_aviso_db(
+                                            format!("Oportunidade #{} -> {}.", id, estagio.as_str()),
+                                            db_err,
+                                        );
                                         self.salvar_dados();
                                     }
                                     Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
@@ -3293,6 +3349,9 @@ impl eframe::App for ErpApp {
                                                         if let Err(e) = inserir_item_pedido(client, id_final as i64, &item_ped) {
                                                             db_err = Some(e.to_string());
                                                         }
+                                                        if let Err(e) = inserir_historico_pedido(client, id_final as i64, "Abertura", op) {
+                                                            db_err.get_or_insert_with(|| e.to_string());
+                                                        }
                                                     }
                                                     Err(e) => db_err = Some(e.to_string()),
                                                 }
@@ -3840,14 +3899,15 @@ impl eframe::App for ErpApp {
                                     } else {
                                         self.pdv_desc.trim().to_string()
                                     };
+                                    let item_pdv = ItemPdv {
+                                        produto_id: 1,
+                                        descricao: desc,
+                                        quantidade: 1.0,
+                                        preco_unitario: preco,
+                                    };
                                     match self.pdv.registrar_venda(
                                         caixa_id,
-                                        vec![ItemPdv {
-                                            produto_id: 1,
-                                            descricao: desc,
-                                            quantidade: 1.0,
-                                            preco_unitario: preco,
-                                        }],
+                                        vec![item_pdv.clone()],
                                         self.pdv_forma,
                                         pago,
                                     ) {
@@ -3874,6 +3934,9 @@ impl eframe::App for ErpApp {
                                                             |item, nid| item.id = nid,
                                                         );
                                                         self.pdv.sincronizar_ids();
+                                                        if let Err(e) = inserir_item_venda_pdv(client, id_final as i64, &item_pdv) {
+                                                            db_err = Some(e.to_string());
+                                                        }
                                                     }
                                                     Err(e) => db_err = Some(e.to_string()),
                                                 }
