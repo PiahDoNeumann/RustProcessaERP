@@ -96,6 +96,8 @@ pub struct LancamentoConta {
     pub empresa_id: u64,
     pub conta_id: u64,
     pub pedido_id: Option<u64>,
+    #[serde(default)]
+    pub os_id: Option<u64>,
     pub tipo: TipoLancamento,
     pub natureza: NaturezaLancamento,
     pub valor: f64,
@@ -214,6 +216,7 @@ impl SysFinService {
             empresa_id: dup.empresa_id,
             conta_id,
             pedido_id: Some(dup.pedido_id),
+            os_id: None,
             tipo: TipoLancamento::Efetivo,
             natureza: NaturezaLancamento::Credito,
             valor: dup.valor,
@@ -247,6 +250,7 @@ impl SysFinService {
             empresa_id,
             conta_id,
             pedido_id,
+            os_id: None,
             tipo,
             natureza,
             valor,
@@ -278,12 +282,76 @@ impl SysFinService {
                 empresa_id,
                 conta_id,
                 pedido_id: Some(pedido_id),
+                os_id: None,
                 tipo: TipoLancamento::Previsao,
                 natureza: NaturezaLancamento::Credito,
                 valor,
                 historico: format!("Previsão Pedido #{}", pedido_id),
             });
         }
+    }
+
+    /// Recria ou apaga a previsão financeira (`STP_INSERT_PREVISION_FROM_OS` — RN-34 / RN-23) vinculada a uma OS.
+    pub fn atualizar_previsao_os(
+        &mut self,
+        empresa_id: u64,
+        conta_id: u64,
+        os_id: u64,
+        valor: f64,
+    ) {
+        self.lancamentos.retain(|l| {
+            !(l.os_id == Some(os_id) && l.tipo == TipoLancamento::Previsao)
+        });
+        if valor > 0.0 {
+            if self.next_lanc_id == 0 {
+                self.next_lanc_id = 1;
+            }
+            let lanc_id = self.next_lanc_id;
+            self.next_lanc_id += 1;
+            self.lancamentos.push(LancamentoConta {
+                id: lanc_id,
+                empresa_id,
+                conta_id,
+                pedido_id: None,
+                os_id: Some(os_id),
+                tipo: TipoLancamento::Previsao,
+                natureza: NaturezaLancamento::Credito,
+                valor,
+                historico: format!("Previsão OS #{}", os_id),
+            });
+        }
+    }
+
+    /// Liquida a previsão da OS e registra o lançamento efetivo de faturamento da OS (`CONTAS_LANCAMENTOS`).
+    pub fn faturar_os_financeiro(
+        &mut self,
+        empresa_id: u64,
+        conta_id: u64,
+        os_id: u64,
+        valor: f64,
+    ) -> Result<LancamentoConta, SysFinError> {
+        if valor <= 0.0 {
+            return Err(SysFinError::ValorInvalido);
+        }
+        self.atualizar_previsao_os(empresa_id, conta_id, os_id, 0.0);
+        if self.next_lanc_id == 0 {
+            self.next_lanc_id = 1;
+        }
+        let lanc_id = self.next_lanc_id;
+        self.next_lanc_id += 1;
+        let lanc = LancamentoConta {
+            id: lanc_id,
+            empresa_id,
+            conta_id,
+            pedido_id: None,
+            os_id: Some(os_id),
+            tipo: TipoLancamento::Efetivo,
+            natureza: NaturezaLancamento::Credito,
+            valor,
+            historico: format!("Faturamento OS #{}", os_id),
+        };
+        self.lancamentos.push(lanc.clone());
+        Ok(lanc)
     }
 
     /// Transfere valor entre duas contas gerando par amarrado Débito + Crédito (`CONTAS_LANCAMENTOS_TRF` — RN-53).
@@ -413,5 +481,29 @@ mod tests {
         assert_eq!(trf.lancamento_credito_id, cred.id);
         assert_eq!(fin.lancamentos.len(), 2);
         assert_eq!(fin.transferencias.len(), 1);
+    }
+
+    #[test]
+    fn previsao_os_recria_e_limpa_sem_afetar_previsao_pedido() {
+        let mut fin = SysFinService::new();
+        fin.atualizar_previsao_pedido(1, 1, 10, 500.0);
+        fin.atualizar_previsao_os(1, 1, 7, 300.0);
+        assert_eq!(fin.lancamentos.len(), 2);
+
+        fin.atualizar_previsao_os(1, 1, 7, 450.0);
+        assert_eq!(fin.lancamentos.len(), 2);
+        let prev_os = fin.lancamentos.iter().find(|l| l.os_id == Some(7)).unwrap();
+        assert_eq!(prev_os.valor, 450.0);
+
+        let efetivo = fin.faturar_os_financeiro(1, 1, 7, 450.0).unwrap();
+        assert_eq!(efetivo.tipo, TipoLancamento::Efetivo);
+        assert_eq!(efetivo.os_id, Some(7));
+        assert_eq!(
+            fin.lancamentos
+                .iter()
+                .filter(|l| l.os_id == Some(7) && l.tipo == TipoLancamento::Previsao)
+                .count(),
+            0
+        );
     }
 }

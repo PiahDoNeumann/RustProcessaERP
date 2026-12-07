@@ -13,7 +13,7 @@ use crate::sysfin::{
 use crate::sysped::{
     HistoricoPedido, ItemPedidoComercial, ParcelaPedido, PedidoComercial, StatusPedido, TipoPedido,
 };
-use crate::syssrv::{InsumoOS, OrdemServico, StatusOrdemServico, TipoInsumo};
+use crate::syssrv::{HistoricoOS, InsumoOS, OrdemServico, StatusOrdemServico, TipoInsumo};
 use crate::sysext::{
     Acabamento, CotacaoCompra, Evento, ItemFichaTecnica, OcorrenciaRodoviaria, OrdemProducao,
 };
@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS operadores (
 );
 
 CREATE TABLE IF NOT EXISTS acessos (
-    operador_login TEXT NOT NULL REFERENCES operadores(login) ON DELETE CASCADE,
+    operador_login TEXT NOT NULL REFERENCES operadores(login),
     modulo TEXT NOT NULL,
     flag_vis BOOLEAN NOT NULL DEFAULT TRUE,
     flag_brw BOOLEAN NOT NULL DEFAULT TRUE,
@@ -199,11 +199,13 @@ CREATE TABLE IF NOT EXISTS contas_lancamentos (
     empresa_id BIGINT NOT NULL,
     conta_id BIGINT NOT NULL,
     pedido_id BIGINT,
+    os_id BIGINT,
     tipo TEXT NOT NULL,
     natureza TEXT NOT NULL,
     valor DOUBLE PRECISION NOT NULL,
     historico TEXT NOT NULL
 );
+ALTER TABLE contas_lancamentos ADD COLUMN IF NOT EXISTS os_id BIGINT;
 
 CREATE TABLE IF NOT EXISTS contas_lancamentos_trf (
     id BIGSERIAL PRIMARY KEY,
@@ -224,11 +226,20 @@ CREATE TABLE IF NOT EXISTS ordens_servico (
     data_inicio TEXT NOT NULL DEFAULT '',
     data_fim TEXT NOT NULL DEFAULT '',
     prazos TEXT NOT NULL DEFAULT '',
+    aprovada BOOLEAN NOT NULL DEFAULT FALSE,
     status TEXT NOT NULL
 );
 ALTER TABLE ordens_servico ADD COLUMN IF NOT EXISTS data_inicio TEXT NOT NULL DEFAULT '';
 ALTER TABLE ordens_servico ADD COLUMN IF NOT EXISTS data_fim TEXT NOT NULL DEFAULT '';
 ALTER TABLE ordens_servico ADD COLUMN IF NOT EXISTS prazos TEXT NOT NULL DEFAULT '';
+ALTER TABLE ordens_servico ADD COLUMN IF NOT EXISTS aprovada BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE TABLE IF NOT EXISTS os_historicos (
+    id BIGSERIAL PRIMARY KEY,
+    os_id BIGINT NOT NULL REFERENCES ordens_servico(id) ON DELETE CASCADE,
+    descricao TEXT NOT NULL,
+    operador TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS ordens_servico_insumos (
     id BIGSERIAL PRIMARY KEY,
@@ -634,15 +645,16 @@ pub fn atualizar_status_duplicata(
     Ok(())
 }
 
-/// Atualiza o status de uma ordem de serviço no PostgreSQL.
+/// Atualiza o status e flag de aprovação (`DTA_APR` — RN-55) de uma ordem de serviço no PostgreSQL.
 pub fn atualizar_status_ordem_servico(
     client: &mut Client,
     os_id: i64,
     status: &str,
+    aprovada: bool,
 ) -> Result<(), postgres::Error> {
     client.execute(
-        "UPDATE ordens_servico SET status = $1 WHERE id = $2",
-        &[&status, &os_id],
+        "UPDATE ordens_servico SET status = $1, aprovada = $2 WHERE id = $3",
+        &[&status, &aprovada, &os_id],
     )?;
     Ok(())
 }
@@ -792,18 +804,20 @@ pub fn listar_duplicatas(client: &mut Client) -> Result<Vec<Duplicata>, postgres
         .collect())
 }
 
-/// Lista ordens de serviço cadastradas no PostgreSQL com insumos hidratados.
+/// Lista ordens de serviço cadastradas no PostgreSQL com insumos e históricos hidratados.
 pub fn listar_ordens_servico(client: &mut Client) -> Result<Vec<OrdemServico>, postgres::Error> {
     let mut insumos_map = listar_insumos_os(client)?;
+    let mut historicos_map = listar_historicos_os(client)?;
     let rows = client.query(
-        "SELECT id, empresa_id, cadastro_id, descricao_problema, data_inicio, data_fim, prazos, status FROM ordens_servico ORDER BY id",
+        "SELECT id, empresa_id, cadastro_id, descricao_problema, data_inicio, data_fim, prazos, aprovada, status FROM ordens_servico ORDER BY id",
         &[],
     )?;
     Ok(rows
         .into_iter()
         .map(|r| {
             let id = r.get::<_, i64>(0) as u64;
-            let status_str: String = r.get(7);
+            let aprovada: bool = r.get(7);
+            let status_str: String = r.get(8);
             let status = StatusOrdemServico::from_str_db(&status_str);
             OrdemServico {
                 id,
@@ -813,9 +827,17 @@ pub fn listar_ordens_servico(client: &mut Client) -> Result<Vec<OrdemServico>, p
                 data_inicio: r.get(4),
                 data_fim: r.get(5),
                 prazos: r.get(6),
+                aprovada: aprovada
+                    || matches!(
+                        status,
+                        StatusOrdemServico::Aprovada
+                            | StatusOrdemServico::Concluida
+                            | StatusOrdemServico::Faturada
+                    ),
                 status,
                 insumos: insumos_map.remove(&id).unwrap_or_default(),
                 historico_status: vec![status],
+                historicos: historicos_map.remove(&id).unwrap_or_default(),
             }
         })
         .collect())
@@ -1839,14 +1861,16 @@ pub fn inserir_lancamento_conta(
     let empresa_id = l.empresa_id as i64;
     let conta_id = l.conta_id as i64;
     let pedido_id = l.pedido_id.map(|p| p as i64);
+    let os_id = l.os_id.map(|o| o as i64);
     let tipo_str = l.tipo.as_str();
     let nat_str = l.natureza.as_str();
     let row = client.query_one(
-        "INSERT INTO contas_lancamentos (empresa_id, conta_id, pedido_id, tipo, natureza, valor, historico) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+        "INSERT INTO contas_lancamentos (empresa_id, conta_id, pedido_id, os_id, tipo, natureza, valor, historico) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
         &[
             &empresa_id,
             &conta_id,
             &pedido_id,
+            &os_id,
             &tipo_str,
             &nat_str,
             &l.valor,
@@ -1868,28 +1892,74 @@ pub fn remover_previsoes_pedido(
     Ok(())
 }
 
+/// Remove previsões financeiras (`STP_INSERT_PREVISION_FROM_OS` — RN-34) vinculadas a uma OS.
+pub fn remover_previsoes_os(
+    client: &mut Client,
+    os_id: i64,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "DELETE FROM contas_lancamentos WHERE os_id = $1 AND tipo = 'Previsao'",
+        &[&os_id],
+    )?;
+    Ok(())
+}
+
+/// Insere uma linha de histórico de mudança de status da OS (`OS_HISTORICOS` — RN-SRV-36).
+pub fn inserir_historico_os(
+    client: &mut Client,
+    os_id: i64,
+    descricao: &str,
+    operador: &str,
+) -> Result<i64, postgres::Error> {
+    let row = client.query_one(
+        "INSERT INTO os_historicos (os_id, descricao, operador) VALUES ($1, $2, $3) RETURNING id",
+        &[&os_id, &descricao, &operador],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Lista históricos de OS agrupados por `os_id`.
+pub fn listar_historicos_os(
+    client: &mut Client,
+) -> Result<HashMap<u64, Vec<HistoricoOS>>, postgres::Error> {
+    let rows = client.query(
+        "SELECT os_id, descricao, operador FROM os_historicos ORDER BY id",
+        &[],
+    )?;
+    let mut mapa: HashMap<u64, Vec<HistoricoOS>> = HashMap::new();
+    for r in rows {
+        let oid = r.get::<_, i64>(0) as u64;
+        mapa.entry(oid).or_default().push(HistoricoOS {
+            descricao: r.get(1),
+            operador: r.get(2),
+        });
+    }
+    Ok(mapa)
+}
+
 /// Lista todos os lançamentos financeiros (`CONTAS_LANCAMENTOS`) ordenados por ID.
 pub fn listar_lancamentos_conta(
     client: &mut Client,
 ) -> Result<Vec<LancamentoConta>, postgres::Error> {
     let rows = client.query(
-        "SELECT id, empresa_id, conta_id, pedido_id, tipo, natureza, valor, historico FROM contas_lancamentos ORDER BY id",
+        "SELECT id, empresa_id, conta_id, pedido_id, os_id, tipo, natureza, valor, historico FROM contas_lancamentos ORDER BY id",
         &[],
     )?;
     Ok(rows
         .into_iter()
         .map(|r| {
-            let tipo_str: String = r.get(4);
-            let nat_str: String = r.get(5);
+            let tipo_str: String = r.get(5);
+            let nat_str: String = r.get(6);
             LancamentoConta {
                 id: r.get::<_, i64>(0) as u64,
                 empresa_id: r.get::<_, i64>(1) as u64,
                 conta_id: r.get::<_, i64>(2) as u64,
                 pedido_id: r.get::<_, Option<i64>>(3).map(|p| p as u64),
+                os_id: r.get::<_, Option<i64>>(4).map(|o| o as u64),
                 tipo: TipoLancamento::from_str_db(&tipo_str),
                 natureza: NaturezaLancamento::from_str_db(&nat_str),
-                valor: r.get(6),
-                historico: r.get(7),
+                valor: r.get(7),
+                historico: r.get(8),
             }
         })
         .collect())
@@ -1978,6 +2048,8 @@ mod tests {
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS contas_lancamentos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS contas_lancamentos_trf"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS ordens_servico_insumos"));
+        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS os_historicos"));
+        assert!(!SCHEMA_SQL.contains("REFERENCES operadores(login) ON DELETE CASCADE"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS manifestos_conhecimentos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS oportunidades_crm_interacoes"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS vendas_pdv_itens"));

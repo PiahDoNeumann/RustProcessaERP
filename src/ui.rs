@@ -15,19 +15,20 @@ use crate::db::{
     atualizar_tipo_pedido, conectar_e_migrar, inserir_acabamento, inserir_almoxarifado,
     inserir_cadastro, inserir_caixa_pdv, inserir_cenario_financeiro,
     inserir_conhecimento_manifesto, inserir_conta_classificacao, inserir_cotacao_compra,
-    inserir_duplicata, inserir_empresa, inserir_evento, inserir_historico_pedido,
-    inserir_insumo_os, inserir_interacao_crm, inserir_item_ficha_tecnica, inserir_item_pedido,
-    inserir_item_venda_pdv, inserir_lancamento_conta, inserir_manifesto,
-    inserir_ocorrencia_rodoviaria, inserir_operador, inserir_oportunidade_crm,
-    inserir_ordem_producao, inserir_ordem_servico, inserir_parcela_pedido, inserir_pedido,
-    inserir_produto, inserir_transferencia_contas, inserir_venda_pdv, listar_acabamentos,
-    listar_acessos, listar_almoxarifados, listar_cadastros, listar_caixas_pdv,
-    listar_cenarios_financeiros, listar_contas_classificacao, listar_cotacoes_compra,
-    listar_duplicatas, listar_empresas, listar_eventos, listar_fichas_tecnicas,
-    listar_lancamentos_conta, listar_manifestos, listar_ocorrencias_rodoviarias, listar_operadores,
-    listar_oportunidades_crm, listar_ordens_producao, listar_ordens_servico, listar_pedidos,
-    listar_produtos, listar_saldos_almoxarifado, listar_saldos_gerais_produto,
-    listar_transferencias_contas, listar_vendas_pdv, remover_previsoes_pedido, salvar_acesso,
+    inserir_duplicata, inserir_empresa, inserir_evento, inserir_historico_os,
+    inserir_historico_pedido, inserir_insumo_os, inserir_interacao_crm,
+    inserir_item_ficha_tecnica, inserir_item_pedido, inserir_item_venda_pdv,
+    inserir_lancamento_conta, inserir_manifesto, inserir_ocorrencia_rodoviaria, inserir_operador,
+    inserir_oportunidade_crm, inserir_ordem_producao, inserir_ordem_servico,
+    inserir_parcela_pedido, inserir_pedido, inserir_produto, inserir_transferencia_contas,
+    inserir_venda_pdv, listar_acabamentos, listar_acessos, listar_almoxarifados, listar_cadastros,
+    listar_caixas_pdv, listar_cenarios_financeiros, listar_contas_classificacao,
+    listar_cotacoes_compra, listar_duplicatas, listar_empresas, listar_eventos,
+    listar_fichas_tecnicas, listar_lancamentos_conta, listar_manifestos,
+    listar_ocorrencias_rodoviarias, listar_operadores, listar_oportunidades_crm,
+    listar_ordens_producao, listar_ordens_servico, listar_pedidos, listar_produtos,
+    listar_saldos_almoxarifado, listar_saldos_gerais_produto, listar_transferencias_contas,
+    listar_vendas_pdv, remover_previsoes_os, remover_previsoes_pedido, salvar_acesso,
     salvar_papeis_cadastro, salvar_saldo_almoxarifado, salvar_saldo_geral_produto, DbConfig,
 };
 use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
@@ -40,7 +41,10 @@ use crate::sysestq::{SysEstqService, TipoMovimentacaoEstoque, TipoOperacaoEstoqu
 use crate::sysext::SysExtService;
 use crate::sysfin::{NaturezaLancamento, SysFinService, TipoLancamento};
 use crate::sysped::{ItemPedidoComercial, ParcelaPedido, StatusPedido, SysPedService, TipoPedido};
-use crate::syssrv::{InsumoOS, StatusOrdemServico, SysSrvService, TipoInsumo};
+use crate::syssrv::{
+    calcular_quantidade_dimensional, validar_datas_os, InsumoOS, StatusOrdemServico, SysSrvService,
+    TipoInsumo,
+};
 use crate::systrans::{ConhecimentoTransporte, StatusManifesto, SysTransService, TipoManifesto};
 use crate::updater::{check_for_updates, github_latest_release_url, UpdateStatus, CURRENT_VERSION};
 
@@ -266,12 +270,21 @@ pub struct ErpApp {
 
     // SysSrv
     os_drawer_aberto: bool,
+    os_insumo_alvo_id: Option<u64>,
     os_filtro: String,
     os_cad_id: String,
     os_desc: String,
     os_dta_ini: String,
     os_dta_fim: String,
     os_prazos: String,
+    os_ins_desc: String,
+    os_ins_tipo: TipoInsumo,
+    os_ins_qtd: String,
+    os_ins_custo: String,
+    os_ins_dimensional: bool,
+    os_ins_alt: String,
+    os_ins_larg: String,
+    os_ins_comp: String,
 
     // SysCtb
     sysctb_subaba: usize, // 0 = Contas, 1 = Cenários
@@ -444,6 +457,9 @@ impl Default for ErpApp {
                     if let Some(local) = syssrv.ordens.get(&os.id) {
                         if os.insumos.is_empty() {
                             os.insumos = local.insumos.clone();
+                        }
+                        if os.historicos.is_empty() {
+                            os.historicos = local.historicos.clone();
                         }
                         os.historico_status = local.historico_status.clone();
                     }
@@ -643,12 +659,21 @@ impl Default for ErpApp {
             trf_valor: "100.00".to_string(),
             trf_hist: String::new(),
             os_drawer_aberto: false,
+            os_insumo_alvo_id: None,
             os_filtro: String::new(),
             os_cad_id: "1".to_string(),
             os_desc: String::new(),
             os_dta_ini: String::new(),
             os_dta_fim: String::new(),
             os_prazos: String::new(),
+            os_ins_desc: String::new(),
+            os_ins_tipo: TipoInsumo::Servico,
+            os_ins_qtd: "1.0".to_string(),
+            os_ins_custo: "100.00".to_string(),
+            os_ins_dimensional: false,
+            os_ins_alt: "1.0".to_string(),
+            os_ins_larg: "1.0".to_string(),
+            os_ins_comp: "1.0".to_string(),
             sysctb_subaba: 0,
             ctb_drawer_aberto: false,
             ctb_filtro: String::new(),
@@ -1872,27 +1897,30 @@ impl eframe::App for ErpApp {
                                 egui::Grid::new("grid_lancamentos").striped(true).num_columns(7).show(ui, |ui| {
                                     ui.strong("ID");
                                     ui.strong("Conta");
-                                    ui.strong("Pedido");
+                                    ui.strong("Origem");
                                     ui.strong("Tipo");
                                     ui.strong("Natureza");
                                     ui.strong("Valor");
                                     ui.strong("Histórico");
                                     ui.end_row();
                                     for l in lancs_ord {
-                                        let ped_str = l
-                                            .pedido_id
-                                            .map(|p| format!("#{}", p))
-                                            .unwrap_or_else(|| "-".into());
+                                        let orig_str = if let Some(p) = l.pedido_id {
+                                            format!("Ped #{}", p)
+                                        } else if let Some(o) = l.os_id {
+                                            format!("OS #{}", o)
+                                        } else {
+                                            "-".into()
+                                        };
                                         if !filtro.is_empty()
                                             && !l.historico.to_lowercase().contains(&filtro)
                                             && !l.conta_id.to_string().contains(&filtro)
-                                            && !ped_str.to_lowercase().contains(&filtro)
+                                            && !orig_str.to_lowercase().contains(&filtro)
                                         {
                                             continue;
                                         }
                                         ui.label(format!("#{}", l.id));
                                         ui.label(format!("Conta #{}", l.conta_id));
-                                        ui.label(ped_str);
+                                        ui.label(orig_str);
                                         ui.label(l.tipo.as_str());
                                         ui.label(l.natureza.as_str());
                                         ui.label(format!("R$ {:.2}", l.valor));
@@ -1950,6 +1978,7 @@ impl eframe::App for ErpApp {
                             ui.heading("SysSrv — Ordens de Serviço");
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.add_enabled(self.pode_ins("SysSrv"), egui::Button::new("+ Nova OS").fill(ACCENT)).clicked() {
+                                    self.os_insumo_alvo_id = None;
                                     self.os_desc.clear();
                                     self.os_dta_ini.clear();
                                     self.os_dta_fim.clear();
@@ -1973,13 +2002,17 @@ impl eframe::App for ErpApp {
                             let mut os_ord: Vec<_> = self.syssrv.ordens.values().cloned().collect();
                             os_ord.sort_by_key(|o| o.id);
                             let mut acao_os: Option<(u64, StatusOrdemServico)> = None;
-                            egui::Grid::new("grid_syssrv").striped(true).num_columns(7).show(ui, |ui| {
+                            let mut abrir_insumo_os: Option<u64> = None;
+                            let can_upd = self.pode_upd("SysSrv");
+                            let can_del = self.pode_del("SysSrv");
+                            egui::Grid::new("grid_syssrv").striped(true).num_columns(8).show(ui, |ui| {
                                 ui.strong("OS");
                                 ui.strong("Cad");
                                 ui.strong("Descrição");
-                                ui.strong("Início");
+                                ui.strong("Período");
+                                ui.strong("Aprov.");
                                 ui.strong("Status");
-                                ui.strong("Custo");
+                                ui.strong("Total");
                                 ui.strong("Ações");
                                 ui.end_row();
                                 for os in os_ord {
@@ -1990,37 +2023,185 @@ impl eframe::App for ErpApp {
                                     {
                                         continue;
                                     }
+                                    let periodo = if os.data_fim.is_empty() {
+                                        os.data_inicio.clone()
+                                    } else {
+                                        format!("{} -> {}", os.data_inicio, os.data_fim)
+                                    };
                                     ui.label(format!("#{}", os.id));
                                     ui.label(format!("#{}", os.cadastro_id));
                                     ui.label(&os.descricao_problema);
-                                    ui.label(&os.data_inicio);
+                                    ui.label(periodo);
+                                    ui.label(if os.aprovada { "Sim" } else { "Não" });
                                     ui.label(os.status.as_str());
-                                    ui.label(format!("R$ {:.2}", os.custo_total()));
+                                    ui.label(format!("R$ {:.2} ({} it.)", os.custo_total(), os.insumos.len()));
                                     ui.horizontal(|ui| {
-                                        if ui.button("Executar").clicked() {
+                                        let encerrada = matches!(
+                                            os.status,
+                                            StatusOrdemServico::Faturada | StatusOrdemServico::Cancelada
+                                        );
+                                        if !encerrada
+                                            && ui.add_enabled(can_upd, egui::Button::new("+ Insumo")).clicked()
+                                        {
+                                            abrir_insumo_os = Some(os.id);
+                                        }
+                                        if !os.aprovada
+                                            && matches!(
+                                                os.status,
+                                                StatusOrdemServico::Aberta | StatusOrdemServico::EmExecucao
+                                            )
+                                            && ui.add_enabled(can_upd, egui::Button::new("Aprovar")).clicked()
+                                        {
+                                            acao_os = Some((os.id, StatusOrdemServico::Aprovada));
+                                        }
+                                        if matches!(
+                                            os.status,
+                                            StatusOrdemServico::Aberta | StatusOrdemServico::Aprovada
+                                        ) && ui.add_enabled(can_upd, egui::Button::new("Executar")).clicked()
+                                        {
                                             acao_os = Some((os.id, StatusOrdemServico::EmExecucao));
                                         }
-                                        if ui.button("Concluir").clicked() {
+                                        if matches!(
+                                            os.status,
+                                            StatusOrdemServico::Aprovada | StatusOrdemServico::EmExecucao
+                                        ) && ui.add_enabled(can_upd, egui::Button::new("Concluir")).clicked()
+                                        {
                                             acao_os = Some((os.id, StatusOrdemServico::Concluida));
                                         }
-                                        if ui.button("Cancelar").clicked() {
+                                        if os.status == StatusOrdemServico::Concluida
+                                            && ui.add_enabled(can_upd, egui::Button::new("Faturar")).clicked()
+                                        {
+                                            acao_os = Some((os.id, StatusOrdemServico::Faturada));
+                                        }
+                                        if !encerrada
+                                            && ui.add_enabled(can_del, egui::Button::new("Cancelar")).clicked()
+                                        {
                                             acao_os = Some((os.id, StatusOrdemServico::Cancelada));
                                         }
                                     });
                                     ui.end_row();
                                 }
                             });
+                            if let Some(os_id) = abrir_insumo_os {
+                                self.os_insumo_alvo_id = Some(os_id);
+                                self.os_ins_desc.clear();
+                                self.os_ins_qtd = "1.0".to_string();
+                                self.os_ins_custo = "100.00".to_string();
+                                self.os_ins_dimensional = false;
+                                self.os_ins_alt = "1.0".to_string();
+                                self.os_ins_larg = "1.0".to_string();
+                                self.os_ins_comp = "1.0".to_string();
+                                self.os_drawer_aberto = true;
+                            }
                             if let Some((id, novo_status)) = acao_os {
-                                match self.syssrv.avancar_status(id, novo_status) {
+                                let op = self.sessao.as_ref().map(|s| s.login.as_str()).unwrap_or("admin");
+                                match self.syssrv.avancar_status_com_operador(id, novo_status, op) {
                                     Ok(()) => {
+                                        let (aprovada, total, hist_desc) = self
+                                            .syssrv
+                                            .ordens
+                                            .get(&id)
+                                            .map(|o| {
+                                                let h = o
+                                                    .historicos
+                                                    .last()
+                                                    .map(|x| x.descricao.clone())
+                                                    .unwrap_or_else(|| novo_status.as_str().to_string());
+                                                (o.aprovada, o.custo_total(), h)
+                                            })
+                                            .unwrap_or((false, 0.0, novo_status.as_str().to_string()));
+                                        let mut db_err = None;
                                         if let Some(client) = self.db_client.as_mut() {
-                                            let _ = atualizar_status_ordem_servico(
+                                            if let Err(e) = atualizar_status_ordem_servico(
                                                 client,
                                                 id as i64,
                                                 novo_status.as_str(),
-                                            );
+                                                aprovada,
+                                            ) {
+                                                db_err = Some(e.to_string());
+                                            } else if let Err(e) = inserir_historico_os(
+                                                client,
+                                                id as i64,
+                                                &hist_desc,
+                                                op,
+                                            ) {
+                                                db_err = Some(e.to_string());
+                                            }
                                         }
-                                        self.mensagem_status = format!("OS #{} -> {}.", id, novo_status.as_str());
+                                        // RN-34: sincroniza previsão/faturamento financeiro da OS em SysBcCx
+                                        match novo_status {
+                                            StatusOrdemServico::Aprovada => {
+                                                self.sysfin.atualizar_previsao_os(1, 1, id, total);
+                                                let prev = self
+                                                    .sysfin
+                                                    .lancamentos
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|l| {
+                                                        l.os_id == Some(id)
+                                                            && l.tipo == TipoLancamento::Previsao
+                                                    })
+                                                    .cloned();
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    if let Err(e) = remover_previsoes_os(client, id as i64) {
+                                                        db_err.get_or_insert_with(|| e.to_string());
+                                                    } else if let Some(p_lanc) = prev {
+                                                        match inserir_lancamento_conta(client, &p_lanc) {
+                                                            Ok(db_id) => {
+                                                                reatribuir_id_vec(
+                                                                    &mut self.sysfin.lancamentos,
+                                                                    p_lanc.id,
+                                                                    db_id as u64,
+                                                                    |item| item.id,
+                                                                    |item, nid| item.id = nid,
+                                                                );
+                                                                self.sysfin.sincronizar_ids();
+                                                            }
+                                                            Err(e) => {
+                                                                db_err.get_or_insert_with(|| e.to_string());
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            StatusOrdemServico::Faturada => {
+                                                if let Ok(efetivo) = self.sysfin.faturar_os_financeiro(1, 1, id, total) {
+                                                    if let Some(client) = self.db_client.as_mut() {
+                                                        if let Err(e) = remover_previsoes_os(client, id as i64) {
+                                                            db_err.get_or_insert_with(|| e.to_string());
+                                                        }
+                                                        match inserir_lancamento_conta(client, &efetivo) {
+                                                            Ok(db_id) => {
+                                                                reatribuir_id_vec(
+                                                                    &mut self.sysfin.lancamentos,
+                                                                    efetivo.id,
+                                                                    db_id as u64,
+                                                                    |item| item.id,
+                                                                    |item, nid| item.id = nid,
+                                                                );
+                                                                self.sysfin.sincronizar_ids();
+                                                            }
+                                                            Err(e) => {
+                                                                db_err.get_or_insert_with(|| e.to_string());
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            StatusOrdemServico::Cancelada => {
+                                                self.sysfin.atualizar_previsao_os(1, 1, id, 0.0);
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    if let Err(e) = remover_previsoes_os(client, id as i64) {
+                                                        db_err.get_or_insert_with(|| e.to_string());
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                        self.mensagem_status = aplicar_aviso_db(
+                                            format!("OS #{} -> {}.", id, novo_status.as_str()),
+                                            db_err,
+                                        );
                                         self.salvar_dados();
                                     }
                                     Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
@@ -3956,97 +4137,233 @@ impl eframe::App for ErpApp {
                         .show(ui, |ui| {
                             ui.set_min_size(Vec2::new(width - 40.0, screen.height() - 40.0));
                             ui.set_max_width(width - 40.0);
-                            ui.heading("Nova Ordem de Serviço");
-                            ui.separator();
-                            egui::ScrollArea::vertical().max_height(screen.height() - 120.0).show(ui, |ui| {
-                                ui.add_space(6.0);
-                                ui.label("Cadastro ID:");
-                                ui.add(egui::TextEdit::singleline(&mut self.os_cad_id).desired_width(ui.available_width()));
-                                ui.label("Descrição do Problema (DSC_ORD):");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.os_desc)
-                                        .hint_text("Descreva o serviço/problema")
-                                        .desired_width(ui.available_width()),
-                                );
-                                ui.horizontal(|ui| {
-                                    ui.label("Início:");
-                                    ui.add(egui::TextEdit::singleline(&mut self.os_dta_ini).hint_text("DD/MM/AAAA").desired_width(100.0));
-                                    ui.label("Fim:");
-                                    ui.add(egui::TextEdit::singleline(&mut self.os_dta_fim).hint_text("DD/MM/AAAA").desired_width(100.0));
-                                });
-                                ui.label("Prazos (LST_PRZ):");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.os_prazos)
-                                        .hint_text("Ex: 30 dias")
-                                        .desired_width(ui.available_width()),
-                                );
-                            });
-                            ui.add_space(12.0);
-                            ui.horizontal(|ui| {
-                                if ui.add(egui::Button::new("Abrir OS").fill(ACCENT)).clicked() {
-                                    if self.os_desc.trim().is_empty() {
-                                        self.mensagem_status = "Preencha a Descrição da OS.".to_string();
-                                    } else {
-                                        let cid = self.os_cad_id.parse::<u64>().unwrap_or(1);
-                                        let os = self.syssrv.abrir_os(1, cid, self.os_desc.trim());
-                                        let ini = self.os_dta_ini.trim().to_string();
-                                        let fim = self.os_dta_fim.trim().to_string();
-                                        let prazos = self.os_prazos.trim().to_string();
-                                        if let Some(item) = self.syssrv.ordens.get_mut(&os.id) {
-                                            item.data_inicio = ini.clone();
-                                            item.data_fim = fim.clone();
-                                            item.prazos = prazos.clone();
-                                        }
-                                        let insumo_inicial = InsumoOS {
-                                            descricao: "Atendimento inicial".into(),
-                                            tipo: TipoInsumo::Servico,
-                                            quantidade: 1.0,
-                                            custo_unitario: 100.0,
-                                        };
-                                        let _ = self.syssrv.adicionar_insumo(
-                                            os.id,
-                                            insumo_inicial.clone(),
+                            if let Some(alvo_id) = self.os_insumo_alvo_id {
+                                ui.heading(format!("Insumo — OS #{}", alvo_id));
+                                ui.separator();
+                                let alt = self.os_ins_alt.trim().replace(',', ".").parse::<f64>().unwrap_or(1.0);
+                                let larg = self.os_ins_larg.trim().replace(',', ".").parse::<f64>().unwrap_or(1.0);
+                                let comp = self.os_ins_comp.trim().replace(',', ".").parse::<f64>().unwrap_or(1.0);
+                                let qtd_dim = calcular_quantidade_dimensional(alt, larg, comp);
+                                egui::ScrollArea::vertical().max_height(screen.height() - 120.0).show(ui, |ui| {
+                                    ui.add_space(6.0);
+                                    ui.label("Descrição do Insumo:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.os_ins_desc)
+                                            .hint_text("Peça, material ou atividade")
+                                            .desired_width(ui.available_width()),
+                                    );
+                                    ui.label("Tipo (FLAG_TINS):");
+                                    egui::ComboBox::from_id_salt("cb_os_ins_tipo")
+                                        .selected_text(self.os_ins_tipo.as_str())
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut self.os_ins_tipo, TipoInsumo::Material, "Material");
+                                            ui.selectable_value(&mut self.os_ins_tipo, TipoInsumo::MaoDeObra, "MaoDeObra");
+                                            ui.selectable_value(&mut self.os_ins_tipo, TipoInsumo::Servico, "Servico");
+                                        });
+                                    ui.add_space(4.0);
+                                    ui.checkbox(
+                                        &mut self.os_ins_dimensional,
+                                        "Quantidade dimensional (Alt × Larg × Comp — RN-SRV-11)",
+                                    );
+                                    if self.os_ins_dimensional {
+                                        ui.horizontal(|ui| {
+                                            ui.label("Alt:");
+                                            ui.add(egui::TextEdit::singleline(&mut self.os_ins_alt).desired_width(55.0));
+                                            ui.label("Larg:");
+                                            ui.add(egui::TextEdit::singleline(&mut self.os_ins_larg).desired_width(55.0));
+                                            ui.label("Comp:");
+                                            ui.add(egui::TextEdit::singleline(&mut self.os_ins_comp).desired_width(55.0));
+                                        });
+                                        ui.label(
+                                            RichText::new(format!("Quantidade calculada: {:.2}", qtd_dim))
+                                                .color(TEXT_MUTED),
                                         );
-                                        let mut id_final = os.id;
-                                        let mut db_err = None;
-                                        if let Some(client) = self.db_client.as_mut() {
-                                            match inserir_ordem_servico(
-                                                client,
-                                                1,
-                                                cid as i64,
-                                                &os.descricao_problema,
-                                                &ini,
-                                                &fim,
-                                                &prazos,
-                                                "Aberta",
-                                            ) {
-                                                Ok(db_id) => {
-                                                    id_final = reatribuir_id_mapa(
-                                                        &mut self.syssrv.ordens,
-                                                        os.id,
-                                                        db_id as u64,
-                                                        |item, nid| item.id = nid,
-                                                    );
-                                                    self.syssrv.sincronizar_ids();
-                                                    if let Err(e) = inserir_insumo_os(client, id_final as i64, &insumo_inicial) {
-                                                        db_err = Some(e.to_string());
+                                    } else {
+                                        ui.label("Quantidade:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.os_ins_qtd).desired_width(ui.available_width()));
+                                    }
+                                    ui.label("Custo Unitário:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.os_ins_custo).desired_width(ui.available_width()));
+                                });
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    if ui.add(egui::Button::new("Adicionar Insumo").fill(ACCENT)).clicked() {
+                                        let qtd = if self.os_ins_dimensional {
+                                            qtd_dim
+                                        } else {
+                                            self.os_ins_qtd.trim().replace(',', ".").parse::<f64>().unwrap_or(0.0)
+                                        };
+                                        let custo = self.os_ins_custo.trim().replace(',', ".").parse::<f64>().unwrap_or(0.0);
+                                        if self.os_ins_desc.trim().is_empty() || qtd <= 0.0 || custo <= 0.0 {
+                                            self.mensagem_status = "Preencha descrição, quantidade > 0 e custo > 0.".to_string();
+                                        } else {
+                                            let novo_ins = InsumoOS {
+                                                descricao: self.os_ins_desc.trim().to_string(),
+                                                tipo: self.os_ins_tipo,
+                                                quantidade: qtd,
+                                                custo_unitario: custo,
+                                            };
+                                            match self.syssrv.adicionar_insumo(alvo_id, novo_ins.clone()) {
+                                                Ok(()) => {
+                                                    let mut db_err = None;
+                                                    if let Some(client) = self.db_client.as_mut() {
+                                                        if let Err(e) = inserir_insumo_os(client, alvo_id as i64, &novo_ins) {
+                                                            db_err = Some(e.to_string());
+                                                        }
                                                     }
+                                                    // RN-23 / RN-34: se a OS já estiver aprovada, regenera a previsão financeira
+                                                    let (aprovada, novo_total) = self
+                                                        .syssrv
+                                                        .ordens
+                                                        .get(&alvo_id)
+                                                        .map(|o| (o.aprovada, o.custo_total()))
+                                                        .unwrap_or((false, 0.0));
+                                                    if aprovada {
+                                                        self.sysfin.atualizar_previsao_os(1, 1, alvo_id, novo_total);
+                                                        let prev = self
+                                                            .sysfin
+                                                            .lancamentos
+                                                            .iter()
+                                                            .rev()
+                                                            .find(|l| {
+                                                                l.os_id == Some(alvo_id)
+                                                                    && l.tipo == TipoLancamento::Previsao
+                                                            })
+                                                            .cloned();
+                                                        if let Some(client) = self.db_client.as_mut() {
+                                                            if let Err(e) = remover_previsoes_os(client, alvo_id as i64) {
+                                                                db_err.get_or_insert_with(|| e.to_string());
+                                                            } else if let Some(p_lanc) = prev {
+                                                                match inserir_lancamento_conta(client, &p_lanc) {
+                                                                    Ok(db_id) => {
+                                                                        reatribuir_id_vec(
+                                                                            &mut self.sysfin.lancamentos,
+                                                                            p_lanc.id,
+                                                                            db_id as u64,
+                                                                            |item| item.id,
+                                                                            |item, nid| item.id = nid,
+                                                                        );
+                                                                        self.sysfin.sincronizar_ids();
+                                                                    }
+                                                                    Err(e) => {
+                                                                        db_err.get_or_insert_with(|| e.to_string());
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    self.mensagem_status = aplicar_aviso_db(
+                                                        format!("Insumo adicionado à OS #{}.", alvo_id),
+                                                        db_err,
+                                                    );
+                                                    self.os_insumo_alvo_id = None;
+                                                    self.os_drawer_aberto = false;
+                                                    self.salvar_dados();
                                                 }
-                                                Err(e) => db_err = Some(e.to_string()),
+                                                Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
                                             }
                                         }
-                                        self.mensagem_status = aplicar_aviso_db(
-                                            format!("OS #{} aberta.", id_final),
-                                            db_err,
-                                        );
-                                        self.os_drawer_aberto = false;
-                                        self.salvar_dados();
                                     }
-                                }
-                                if ui.button("Fechar").clicked() {
-                                    self.os_drawer_aberto = false;
-                                }
-                            });
+                                    if ui.button("Fechar").clicked() {
+                                        self.os_insumo_alvo_id = None;
+                                        self.os_drawer_aberto = false;
+                                    }
+                                });
+                            } else {
+                                ui.heading("Nova Ordem de Serviço");
+                                ui.separator();
+                                egui::ScrollArea::vertical().max_height(screen.height() - 120.0).show(ui, |ui| {
+                                    ui.add_space(6.0);
+                                    ui.label("Cadastro ID:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.os_cad_id).desired_width(ui.available_width()));
+                                    ui.label("Descrição do Problema (DSC_ORD):");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.os_desc)
+                                            .hint_text("Descreva o serviço/problema")
+                                            .desired_width(ui.available_width()),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label("Início:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.os_dta_ini).hint_text("DD/MM/AAAA").desired_width(100.0));
+                                        ui.label("Fim:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.os_dta_fim).hint_text("DD/MM/AAAA").desired_width(100.0));
+                                    });
+                                    ui.label("Prazos (LST_PRZ):");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.os_prazos)
+                                            .hint_text("Ex: 30 dias")
+                                            .desired_width(ui.available_width()),
+                                    );
+                                });
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    if ui.add(egui::Button::new("Abrir OS").fill(ACCENT)).clicked() {
+                                        if self.os_desc.trim().is_empty() {
+                                            self.mensagem_status = "Preencha a Descrição da OS.".to_string();
+                                        } else if let Err(e) = validar_datas_os(&self.os_dta_ini, &self.os_dta_fim) {
+                                            self.mensagem_status = format!("Datas inválidas (RN-57): {:?}.", e);
+                                        } else {
+                                            let cid = self.os_cad_id.parse::<u64>().unwrap_or(1);
+                                            let os = self.syssrv.abrir_os(1, cid, self.os_desc.trim());
+                                            let ini = self.os_dta_ini.trim().to_string();
+                                            let fim = self.os_dta_fim.trim().to_string();
+                                            let prazos = self.os_prazos.trim().to_string();
+                                            if let Some(item) = self.syssrv.ordens.get_mut(&os.id) {
+                                                item.data_inicio = ini.clone();
+                                                item.data_fim = fim.clone();
+                                                item.prazos = prazos.clone();
+                                            }
+                                            let insumo_inicial = InsumoOS {
+                                                descricao: "Atendimento inicial".into(),
+                                                tipo: TipoInsumo::Servico,
+                                                quantidade: 1.0,
+                                                custo_unitario: 100.0,
+                                            };
+                                            let _ = self.syssrv.adicionar_insumo(
+                                                os.id,
+                                                insumo_inicial.clone(),
+                                            );
+                                            let mut id_final = os.id;
+                                            let mut db_err = None;
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                match inserir_ordem_servico(
+                                                    client,
+                                                    1,
+                                                    cid as i64,
+                                                    &os.descricao_problema,
+                                                    &ini,
+                                                    &fim,
+                                                    &prazos,
+                                                    "Aberta",
+                                                ) {
+                                                    Ok(db_id) => {
+                                                        id_final = reatribuir_id_mapa(
+                                                            &mut self.syssrv.ordens,
+                                                            os.id,
+                                                            db_id as u64,
+                                                            |item, nid| item.id = nid,
+                                                        );
+                                                        self.syssrv.sincronizar_ids();
+                                                        if let Err(e) = inserir_insumo_os(client, id_final as i64, &insumo_inicial) {
+                                                            db_err = Some(e.to_string());
+                                                        }
+                                                    }
+                                                    Err(e) => db_err = Some(e.to_string()),
+                                                }
+                                            }
+                                            self.mensagem_status = aplicar_aviso_db(
+                                                format!("OS #{} aberta.", id_final),
+                                                db_err,
+                                            );
+                                            self.os_drawer_aberto = false;
+                                            self.salvar_dados();
+                                        }
+                                    }
+                                    if ui.button("Fechar").clicked() {
+                                        self.os_drawer_aberto = false;
+                                    }
+                                });
+                            }
                         });
                 });
         }
