@@ -102,11 +102,25 @@ pub struct LancamentoConta {
     pub historico: String,
 }
 
+/// Par amarrado de transferência entre contas (`CONTAS_LANCAMENTOS_TRF` — RN-53).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransferenciaContas {
+    pub id: u64,
+    pub empresa_id: u64,
+    pub conta_origem_id: u64,
+    pub conta_destino_id: u64,
+    pub lancamento_debito_id: u64,
+    pub lancamento_credito_id: u64,
+    pub valor: f64,
+    pub historico: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SysFinError {
     DuplicataNaoEncontrada,
     DuplicataJaLiquidada,
     ValorInvalido,
+    ContasIguais,
 }
 
 /// Serviço `SysFat` + `SysBcCx` em memória (serializável).
@@ -114,8 +128,12 @@ pub enum SysFinError {
 pub struct SysFinService {
     next_dup_id: u64,
     next_lanc_id: u64,
+    #[serde(default)]
+    next_trf_id: u64,
     pub duplicatas: HashMap<u64, Duplicata>,
     pub lancamentos: Vec<LancamentoConta>,
+    #[serde(default)]
+    pub transferencias: Vec<TransferenciaContas>,
 }
 
 impl SysFinService {
@@ -123,6 +141,7 @@ impl SysFinService {
         Self {
             next_dup_id: 1,
             next_lanc_id: 1,
+            next_trf_id: 1,
             ..Default::default()
         }
     }
@@ -267,12 +286,75 @@ impl SysFinService {
         }
     }
 
+    /// Transfere valor entre duas contas gerando par amarrado Débito + Crédito (`CONTAS_LANCAMENTOS_TRF` — RN-53).
+    pub fn transferir_entre_contas(
+        &mut self,
+        empresa_id: u64,
+        conta_origem_id: u64,
+        conta_destino_id: u64,
+        valor: f64,
+        historico: &str,
+    ) -> Result<(LancamentoConta, LancamentoConta, TransferenciaContas), SysFinError> {
+        if valor <= 0.0 {
+            return Err(SysFinError::ValorInvalido);
+        }
+        if conta_origem_id == conta_destino_id {
+            return Err(SysFinError::ContasIguais);
+        }
+        let hist_limpo = if historico.trim().is_empty() {
+            format!(
+                "Transferência Conta #{} -> Conta #{}",
+                conta_origem_id, conta_destino_id
+            )
+        } else {
+            historico.trim().to_string()
+        };
+        let deb = self.registrar_lancamento(
+            empresa_id,
+            conta_origem_id,
+            None,
+            TipoLancamento::Efetivo,
+            NaturezaLancamento::Debito,
+            valor,
+            &format!("{} [Saída -> Conta #{}]", hist_limpo, conta_destino_id),
+        )?;
+        let cred = self.registrar_lancamento(
+            empresa_id,
+            conta_destino_id,
+            None,
+            TipoLancamento::Efetivo,
+            NaturezaLancamento::Credito,
+            valor,
+            &format!("{} [Entrada <- Conta #{}]", hist_limpo, conta_origem_id),
+        )?;
+        if self.next_trf_id == 0 {
+            self.next_trf_id = 1;
+        }
+        let trf_id = self.next_trf_id;
+        self.next_trf_id += 1;
+        let trf = TransferenciaContas {
+            id: trf_id,
+            empresa_id,
+            conta_origem_id,
+            conta_destino_id,
+            lancamento_debito_id: deb.id,
+            lancamento_credito_id: cred.id,
+            valor,
+            historico: hist_limpo,
+        };
+        self.transferencias.push(trf.clone());
+        Ok((deb, cred, trf))
+    }
+
     pub fn sincronizar_ids(&mut self) {
         if let Some(&max_id) = self.duplicatas.keys().max() {
             self.next_dup_id = self.next_dup_id.max(max_id + 1);
         }
         if let Some(max_lanc) = self.lancamentos.iter().map(|l| l.id).max() {
             self.next_lanc_id = self.next_lanc_id.max(max_lanc + 1);
+        }
+        if let Some(max_trf) = self.transferencias.iter().map(|t| t.id).max() {
+            self.next_trf_id = self.next_trf_id.max(max_trf + 1);
         }
     }
 }
@@ -313,5 +395,23 @@ mod tests {
             .registrar_lancamento(1, 2, None, TipoLancamento::Previsao, NaturezaLancamento::Credito, 120.0, "Prev")
             .unwrap();
         assert_eq!(l2.id, 51);
+    }
+
+    #[test]
+    fn transferencia_entre_contas_gera_par_amarrado_e_rejeita_mesma_conta() {
+        let mut fin = SysFinService::new();
+        assert_eq!(
+            fin.transferir_entre_contas(1, 1, 1, 100.0, "Inválida"),
+            Err(SysFinError::ContasIguais)
+        );
+        let (deb, cred, trf) = fin
+            .transferir_entre_contas(1, 1, 2, 350.0, "Aplicação CDB")
+            .unwrap();
+        assert_eq!(deb.natureza, NaturezaLancamento::Debito);
+        assert_eq!(cred.natureza, NaturezaLancamento::Credito);
+        assert_eq!(trf.lancamento_debito_id, deb.id);
+        assert_eq!(trf.lancamento_credito_id, cred.id);
+        assert_eq!(fin.lancamentos.len(), 2);
+        assert_eq!(fin.transferencias.len(), 1);
     }
 }

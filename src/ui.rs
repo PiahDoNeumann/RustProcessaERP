@@ -12,22 +12,23 @@ use crate::db::{
     atualizar_estagio_crm, atualizar_evento_inscritos, atualizar_ordem_producao_concluida,
     atualizar_produto, atualizar_saldo_conta, atualizar_status_duplicata,
     atualizar_status_manifesto, atualizar_status_ordem_servico, atualizar_status_pedido,
-    conectar_e_migrar, inserir_acabamento, inserir_almoxarifado, inserir_cadastro,
-    inserir_caixa_pdv, inserir_cenario_financeiro, inserir_conhecimento_manifesto,
-    inserir_conta_classificacao, inserir_cotacao_compra, inserir_duplicata, inserir_empresa,
-    inserir_evento, inserir_historico_pedido, inserir_insumo_os, inserir_interacao_crm,
-    inserir_item_ficha_tecnica, inserir_item_pedido, inserir_item_venda_pdv,
-    inserir_lancamento_conta, inserir_manifesto, inserir_ocorrencia_rodoviaria, inserir_operador,
-    inserir_oportunidade_crm, inserir_ordem_producao, inserir_ordem_servico,
-    inserir_parcela_pedido, inserir_pedido, inserir_produto, inserir_venda_pdv,
-    listar_acabamentos, listar_acessos, listar_almoxarifados, listar_cadastros, listar_caixas_pdv,
+    atualizar_tipo_pedido, conectar_e_migrar, inserir_acabamento, inserir_almoxarifado,
+    inserir_cadastro, inserir_caixa_pdv, inserir_cenario_financeiro,
+    inserir_conhecimento_manifesto, inserir_conta_classificacao, inserir_cotacao_compra,
+    inserir_duplicata, inserir_empresa, inserir_evento, inserir_historico_pedido,
+    inserir_insumo_os, inserir_interacao_crm, inserir_item_ficha_tecnica, inserir_item_pedido,
+    inserir_item_venda_pdv, inserir_lancamento_conta, inserir_manifesto,
+    inserir_ocorrencia_rodoviaria, inserir_operador, inserir_oportunidade_crm,
+    inserir_ordem_producao, inserir_ordem_servico, inserir_parcela_pedido, inserir_pedido,
+    inserir_produto, inserir_transferencia_contas, inserir_venda_pdv, listar_acabamentos,
+    listar_acessos, listar_almoxarifados, listar_cadastros, listar_caixas_pdv,
     listar_cenarios_financeiros, listar_contas_classificacao, listar_cotacoes_compra,
     listar_duplicatas, listar_empresas, listar_eventos, listar_fichas_tecnicas,
     listar_lancamentos_conta, listar_manifestos, listar_ocorrencias_rodoviarias, listar_operadores,
     listar_oportunidades_crm, listar_ordens_producao, listar_ordens_servico, listar_pedidos,
-    listar_produtos, listar_saldos_almoxarifado, listar_saldos_gerais_produto, listar_vendas_pdv,
-    remover_previsoes_pedido, salvar_acesso, salvar_papeis_cadastro, salvar_saldo_almoxarifado,
-    salvar_saldo_geral_produto, DbConfig,
+    listar_produtos, listar_saldos_almoxarifado, listar_saldos_gerais_produto,
+    listar_transferencias_contas, listar_vendas_pdv, remover_previsoes_pedido, salvar_acesso,
+    salvar_papeis_cadastro, salvar_saldo_almoxarifado, salvar_saldo_geral_produto, DbConfig,
 };
 use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
 use crate::syscad::{
@@ -38,7 +39,7 @@ use crate::sysctb::SysCtbService;
 use crate::sysestq::{SysEstqService, TipoMovimentacaoEstoque, TipoOperacaoEstoque};
 use crate::sysext::SysExtService;
 use crate::sysfin::{NaturezaLancamento, SysFinService, TipoLancamento};
-use crate::sysped::{ItemPedidoComercial, ParcelaPedido, SysPedService, TipoPedido};
+use crate::sysped::{ItemPedidoComercial, ParcelaPedido, StatusPedido, SysPedService, TipoPedido};
 use crate::syssrv::{InsumoOS, StatusOrdemServico, SysSrvService, TipoInsumo};
 use crate::systrans::{ConhecimentoTransporte, StatusManifesto, SysTransService, TipoManifesto};
 use crate::updater::{check_for_updates, github_latest_release_url, UpdateStatus, CURRENT_VERSION};
@@ -245,7 +246,7 @@ pub struct ErpApp {
     ped_entr_parc: bool,
 
     // SysFin
-    sysfin_subaba: usize, // 0 = Duplicatas (SysFat), 1 = Lançamentos (SysBcCx)
+    sysfin_subaba: usize, // 0 = Duplicatas (SysFat), 1 = Lançamentos (SysBcCx), 2 = Transferências (RN-53)
     fin_drawer_aberto: bool,
     fin_filtro: String,
     fin_ped_id: String,
@@ -258,6 +259,10 @@ pub struct ErpApp {
     lanc_natureza: NaturezaLancamento,
     lanc_valor: String,
     lanc_hist: String,
+    trf_origem_id: String,
+    trf_destino_id: String,
+    trf_valor: String,
+    trf_hist: String,
 
     // SysSrv
     os_drawer_aberto: bool,
@@ -427,6 +432,11 @@ impl Default for ErpApp {
             if let Ok(lancs) = listar_lancamentos_conta(client) {
                 if !lancs.is_empty() {
                     sysfin.lancamentos = lancs;
+                }
+            }
+            if let Ok(trfs) = listar_transferencias_contas(client) {
+                if !trfs.is_empty() {
+                    sysfin.transferencias = trfs;
                 }
             }
             if let Ok(ordens) = listar_ordens_servico(client) {
@@ -628,6 +638,10 @@ impl Default for ErpApp {
             lanc_natureza: NaturezaLancamento::Credito,
             lanc_valor: "100.00".to_string(),
             lanc_hist: String::new(),
+            trf_origem_id: "1".to_string(),
+            trf_destino_id: "2".to_string(),
+            trf_valor: "100.00".to_string(),
+            trf_hist: String::new(),
             os_drawer_aberto: false,
             os_filtro: String::new(),
             os_cad_id: "1".to_string(),
@@ -1440,6 +1454,7 @@ impl eframe::App for ErpApp {
                     Aba::SysPed => {
                         #[derive(Clone, Copy)]
                         enum AcaoPedido {
+                            Promover,
                             Liberar,
                             Faturar,
                             Cancelar,
@@ -1471,6 +1486,7 @@ impl eframe::App for ErpApp {
                             let mut peds_ord: Vec<_> = self.sysped.pedidos.values().cloned().collect();
                             peds_ord.sort_by_key(|p| p.id);
                             let mut acao: Option<(u64, AcaoPedido)> = None;
+                            let can_upd = self.pode_upd("SysPed");
                             let can_del = self.pode_del("SysPed");
                             egui::Grid::new("grid_sysped").striped(true).num_columns(7).show(ui, |ui| {
                                 ui.strong("ID");
@@ -1496,6 +1512,11 @@ impl eframe::App for ErpApp {
                                     ui.label(p.status.as_str());
                                     ui.label(format!("R$ {:.2}", p.total()));
                                     ui.horizontal(|ui| {
+                                        if p.tipo == TipoPedido::Orcamento && p.status == StatusPedido::Aberto {
+                                            if ui.add_enabled(can_upd, egui::Button::new("Promover Venda")).clicked() {
+                                                acao = Some((p.id, AcaoPedido::Promover));
+                                            }
+                                        }
                                         if ui.button("Liberar").clicked() {
                                             acao = Some((p.id, AcaoPedido::Liberar));
                                         }
@@ -1511,135 +1532,162 @@ impl eframe::App for ErpApp {
                             });
                             if let Some((id, op_ped)) = acao {
                                 let op = self.sessao.as_ref().map(|s| s.login.as_str()).unwrap_or("admin");
-                                let mut db_err_fat = None;
-                                let (res, novo_status) = match op_ped {
-                                    AcaoPedido::Liberar => {
-                                        let r = self.sysped.liberar_pedido(id, op);
-                                        if r.is_ok() {
-                                            let total = self
+                                if matches!(op_ped, AcaoPedido::Promover) {
+                                    match self.sysped.promover_orcamento(id, op) {
+                                        Ok(()) => {
+                                            let mut db_err = None;
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                if let Err(e) = atualizar_tipo_pedido(client, id as i64, "Venda") {
+                                                    db_err = Some(e.to_string());
+                                                } else if let Err(e) = inserir_historico_pedido(
+                                                    client,
+                                                    id as i64,
+                                                    "Promovido para Venda",
+                                                    op,
+                                                ) {
+                                                    db_err = Some(e.to_string());
+                                                }
+                                            }
+                                            self.mensagem_status = aplicar_aviso_db(
+                                                format!("Orçamento #{} promovido para Pedido de Venda.", id),
+                                                db_err,
+                                            );
+                                            self.salvar_dados();
+                                        }
+                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                    }
+                                } else {
+                                    let mut db_err_fat = None;
+                                    let (res, novo_status) = match op_ped {
+                                        AcaoPedido::Promover => unreachable!(),
+                                        AcaoPedido::Liberar => {
+                                            let r = self.sysped.liberar_pedido(id, op);
+                                            if r.is_ok() {
+                                                let total = self
+                                                    .sysped
+                                                    .pedidos
+                                                    .get(&id)
+                                                    .map(|p| p.total())
+                                                    .unwrap_or(0.0);
+                                                self.sysfin.atualizar_previsao_pedido(1, 1, id, total);
+                                                let prev = self
+                                                    .sysfin
+                                                    .lancamentos
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|l| {
+                                                        l.pedido_id == Some(id)
+                                                            && l.tipo == TipoLancamento::Previsao
+                                                    })
+                                                    .cloned();
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    if let Err(e) = remover_previsoes_pedido(client, id as i64) {
+                                                        db_err_fat = Some(e.to_string());
+                                                    } else if let Some(p_lanc) = prev {
+                                                        match inserir_lancamento_conta(client, &p_lanc) {
+                                                            Ok(db_id) => {
+                                                                reatribuir_id_vec(
+                                                                    &mut self.sysfin.lancamentos,
+                                                                    p_lanc.id,
+                                                                    db_id as u64,
+                                                                    |item| item.id,
+                                                                    |item, nid| item.id = nid,
+                                                                );
+                                                                self.sysfin.sincronizar_ids();
+                                                            }
+                                                            Err(e) => db_err_fat = Some(e.to_string()),
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            (r, "Liberado")
+                                        }
+                                        AcaoPedido::Faturar => {
+                                            let (total, cad_id) = self
                                                 .sysped
                                                 .pedidos
                                                 .get(&id)
-                                                .map(|p| p.total())
-                                                .unwrap_or(0.0);
-                                            self.sysfin.atualizar_previsao_pedido(1, 1, id, total);
-                                            let prev = self
-                                                .sysfin
-                                                .lancamentos
-                                                .iter()
-                                                .rev()
-                                                .find(|l| {
-                                                    l.pedido_id == Some(id)
-                                                        && l.tipo == TipoLancamento::Previsao
-                                                })
-                                                .cloned();
-                                            if let Some(client) = self.db_client.as_mut() {
-                                                if let Err(e) = remover_previsoes_pedido(client, id as i64) {
-                                                    db_err_fat = Some(e.to_string());
-                                                } else if let Some(p_lanc) = prev {
-                                                    match inserir_lancamento_conta(client, &p_lanc) {
-                                                        Ok(db_id) => {
-                                                            reatribuir_id_vec(
-                                                                &mut self.sysfin.lancamentos,
-                                                                p_lanc.id,
-                                                                db_id as u64,
-                                                                |item| item.id,
-                                                                |item, nid| item.id = nid,
-                                                            );
-                                                            self.sysfin.sincronizar_ids();
-                                                        }
-                                                        Err(e) => db_err_fat = Some(e.to_string()),
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        (r, "Liberado")
-                                    }
-                                    AcaoPedido::Faturar => {
-                                        let (total, cad_id) = self
-                                            .sysped
-                                            .pedidos
-                                            .get(&id)
-                                            .map(|p| (p.total(), p.cadastro_id))
-                                            .unwrap_or((0.0, 1));
-                                        let parcela = ParcelaPedido {
-                                            numero: 1,
-                                            valor: total,
-                                            dias_vencimento: 30,
-                                        };
-                                        let r = self.sysped.faturar_pedido(
-                                            id,
-                                            vec![parcela.clone()],
-                                            op,
-                                        );
-                                        if r.is_ok() {
-                                            self.sysfin.atualizar_previsao_pedido(1, 1, id, 0.0);
-                                            if let Some(client) = self.db_client.as_mut() {
-                                                let _ = remover_previsoes_pedido(client, id as i64);
-                                                if let Err(e) = inserir_parcela_pedido(client, id as i64, &parcela) {
-                                                    db_err_fat = Some(e.to_string());
-                                                }
-                                            }
-                                            // Regra do Delphi: faturamento gera duplicata automaticamente no SysFin
-                                            if let Ok(dup) = self.sysfin.emitir_duplicata(1, id, cad_id, 1, total) {
+                                                .map(|p| (p.total(), p.cadastro_id))
+                                                .unwrap_or((0.0, 1));
+                                            let parcela = ParcelaPedido {
+                                                numero: 1,
+                                                valor: total,
+                                                dias_vencimento: 30,
+                                            };
+                                            let r = self.sysped.faturar_pedido(
+                                                id,
+                                                vec![parcela.clone()],
+                                                op,
+                                            );
+                                            if r.is_ok() {
+                                                self.sysfin.atualizar_previsao_pedido(1, 1, id, 0.0);
                                                 if let Some(client) = self.db_client.as_mut() {
-                                                    match inserir_duplicata(
-                                                        client,
-                                                        1,
-                                                        id as i64,
-                                                        cad_id as i64,
-                                                        1,
-                                                        total,
-                                                        "",
-                                                        "",
-                                                        "Aberta",
-                                                    ) {
-                                                        Ok(db_id) => {
-                                                            reatribuir_id_mapa(
-                                                                &mut self.sysfin.duplicatas,
-                                                                dup.id,
-                                                                db_id as u64,
-                                                                |item, nid| item.id = nid,
-                                                            );
-                                                            self.sysfin.sincronizar_ids();
-                                                        }
-                                                        Err(e) => {
-                                                            db_err_fat.get_or_insert_with(|| e.to_string());
+                                                    let _ = remover_previsoes_pedido(client, id as i64);
+                                                    if let Err(e) = inserir_parcela_pedido(client, id as i64, &parcela) {
+                                                        db_err_fat = Some(e.to_string());
+                                                    }
+                                                }
+                                                // Regra do Delphi: faturamento gera duplicata automaticamente no SysFin
+                                                if let Ok(dup) = self.sysfin.emitir_duplicata(1, id, cad_id, 1, total) {
+                                                    if let Some(client) = self.db_client.as_mut() {
+                                                        match inserir_duplicata(
+                                                            client,
+                                                            1,
+                                                            id as i64,
+                                                            cad_id as i64,
+                                                            1,
+                                                            total,
+                                                            "",
+                                                            "",
+                                                            "Aberta",
+                                                        ) {
+                                                            Ok(db_id) => {
+                                                                reatribuir_id_mapa(
+                                                                    &mut self.sysfin.duplicatas,
+                                                                    dup.id,
+                                                                    db_id as u64,
+                                                                    |item, nid| item.id = nid,
+                                                                );
+                                                                self.sysfin.sincronizar_ids();
+                                                            }
+                                                            Err(e) => {
+                                                                db_err_fat.get_or_insert_with(|| e.to_string());
+                                                            }
                                                         }
                                                     }
                                                 }
                                             }
+                                            (r, "Faturado")
                                         }
-                                        (r, "Faturado")
-                                    }
-                                    AcaoPedido::Cancelar => {
-                                        let r = self.sysped.cancelar_pedido(id, op);
-                                        if r.is_ok() {
-                                            self.sysfin.atualizar_previsao_pedido(1, 1, id, 0.0);
+                                        AcaoPedido::Cancelar => {
+                                            let r = self.sysped.cancelar_pedido(id, op);
+                                            if r.is_ok() {
+                                                self.sysfin.atualizar_previsao_pedido(1, 1, id, 0.0);
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    let _ = remover_previsoes_pedido(client, id as i64);
+                                                }
+                                            }
+                                            (r, "Cancelado")
+                                        }
+                                    };
+                                    match res {
+                                        Ok(()) => {
+                                            let mut db_err = db_err_fat;
                                             if let Some(client) = self.db_client.as_mut() {
-                                                let _ = remover_previsoes_pedido(client, id as i64);
+                                                if let Err(e) = atualizar_status_pedido(client, id as i64, novo_status) {
+                                                    db_err.get_or_insert_with(|| e.to_string());
+                                                } else if let Err(e) = inserir_historico_pedido(client, id as i64, novo_status, op) {
+                                                    db_err.get_or_insert_with(|| e.to_string());
+                                                }
                                             }
+                                            self.mensagem_status = aplicar_aviso_db(
+                                                format!("Pedido #{} -> {}.", id, novo_status),
+                                                db_err,
+                                            );
+                                            self.salvar_dados();
                                         }
-                                        (r, "Cancelado")
+                                        Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
                                     }
-                                };
-                                match res {
-                                    Ok(()) => {
-                                        let mut db_err = db_err_fat;
-                                        if let Some(client) = self.db_client.as_mut() {
-                                            if let Err(e) = atualizar_status_pedido(client, id as i64, novo_status) {
-                                                db_err.get_or_insert_with(|| e.to_string());
-                                            } else if let Err(e) = inserir_historico_pedido(client, id as i64, novo_status, op) {
-                                                db_err.get_or_insert_with(|| e.to_string());
-                                            }
-                                        }
-                                        self.mensagem_status = aplicar_aviso_db(
-                                            format!("Pedido #{} -> {}.", id, novo_status),
-                                            db_err,
-                                        );
-                                        self.salvar_dados();
-                                    }
-                                    Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
                                 }
                             }
                         });
@@ -1654,18 +1702,25 @@ impl eframe::App for ErpApp {
                         ui.horizontal(|ui| {
                             ui.heading("SysFat + SysBcCx — Duplicatas e Lançamentos");
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let btn_lbl = if self.sysfin_subaba == 0 {
-                                    "+ Nova Duplicata"
-                                } else {
-                                    "+ Novo Lançamento"
+                                let btn_lbl = match self.sysfin_subaba {
+                                    0 => "+ Nova Duplicata",
+                                    1 => "+ Novo Lançamento",
+                                    _ => "+ Nova Transferência",
                                 };
                                 if ui.add_enabled(self.pode_ins("SysFin"), egui::Button::new(btn_lbl).fill(ACCENT)).clicked() {
-                                    if self.sysfin_subaba == 0 {
-                                        self.fin_num_bol.clear();
-                                        self.fin_dta_venc.clear();
-                                    } else {
-                                        self.lanc_hist.clear();
-                                        self.lanc_valor = "100.00".to_string();
+                                    match self.sysfin_subaba {
+                                        0 => {
+                                            self.fin_num_bol.clear();
+                                            self.fin_dta_venc.clear();
+                                        }
+                                        1 => {
+                                            self.lanc_hist.clear();
+                                            self.lanc_valor = "100.00".to_string();
+                                        }
+                                        _ => {
+                                            self.trf_hist.clear();
+                                            self.trf_valor = "100.00".to_string();
+                                        }
                                     }
                                     self.fin_drawer_aberto = true;
                                 }
@@ -1674,6 +1729,7 @@ impl eframe::App for ErpApp {
                         ui.horizontal(|ui| {
                             ui.selectable_value(&mut self.sysfin_subaba, 0, "Duplicatas (SysFat)");
                             ui.selectable_value(&mut self.sysfin_subaba, 1, "Lançamentos (SysBcCx)");
+                            ui.selectable_value(&mut self.sysfin_subaba, 2, "Transferências (RN-53)");
                         });
                         ui.add_space(8.0);
                         if self.sysfin_subaba == 0 {
@@ -1778,7 +1834,7 @@ impl eframe::App for ErpApp {
                                     }
                                 }
                             });
-                        } else {
+                        } else if self.sysfin_subaba == 1 {
                             Self::card_frame().show(ui, |ui| {
                                 let mut saldo_efetivo = 0.0;
                                 let mut total_previsao = 0.0;
@@ -1841,6 +1897,48 @@ impl eframe::App for ErpApp {
                                         ui.label(l.natureza.as_str());
                                         ui.label(format!("R$ {:.2}", l.valor));
                                         ui.label(&l.historico);
+                                        ui.end_row();
+                                    }
+                                });
+                            });
+                        } else {
+                            Self::card_frame().show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Buscar:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.fin_filtro)
+                                            .hint_text("Conta origem/destino ou histórico...")
+                                            .desired_width(260.0),
+                                    );
+                                });
+                                ui.separator();
+                                let filtro = self.fin_filtro.to_lowercase();
+                                let mut trfs_ord = self.sysfin.transferencias.clone();
+                                trfs_ord.sort_by_key(|t| t.id);
+                                egui::Grid::new("grid_transferencias").striped(true).num_columns(7).show(ui, |ui| {
+                                    ui.strong("ID");
+                                    ui.strong("Conta Origem");
+                                    ui.strong("Conta Destino");
+                                    ui.strong("Lanç. Débito");
+                                    ui.strong("Lanç. Crédito");
+                                    ui.strong("Valor");
+                                    ui.strong("Histórico");
+                                    ui.end_row();
+                                    for t in trfs_ord {
+                                        if !filtro.is_empty()
+                                            && !t.historico.to_lowercase().contains(&filtro)
+                                            && !t.conta_origem_id.to_string().contains(&filtro)
+                                            && !t.conta_destino_id.to_string().contains(&filtro)
+                                        {
+                                            continue;
+                                        }
+                                        ui.label(format!("#{}", t.id));
+                                        ui.label(format!("Conta #{}", t.conta_origem_id));
+                                        ui.label(format!("Conta #{}", t.conta_destino_id));
+                                        ui.label(format!("#{}", t.lancamento_debito_id));
+                                        ui.label(format!("#{}", t.lancamento_credito_id));
+                                        ui.label(format!("R$ {:.2}", t.valor));
+                                        ui.label(&t.historico);
                                         ui.end_row();
                                     }
                                 });
@@ -3649,7 +3747,7 @@ impl eframe::App for ErpApp {
                                         self.fin_drawer_aberto = false;
                                     }
                                 });
-                            } else {
+                            } else if self.sysfin_subaba == 1 {
                                 ui.heading("Novo Lançamento (SysBcCx)");
                                 ui.separator();
                                 egui::ScrollArea::vertical().max_height(screen.height() - 120.0).show(ui, |ui| {
@@ -3718,6 +3816,114 @@ impl eframe::App for ErpApp {
                                                 }
                                                 self.mensagem_status = aplicar_aviso_db(
                                                     format!("Lançamento #{} registrado.", id_final),
+                                                    db_err,
+                                                );
+                                                self.fin_drawer_aberto = false;
+                                                self.salvar_dados();
+                                            }
+                                            Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                        }
+                                    }
+                                    if ui.button("Fechar").clicked() {
+                                        self.fin_drawer_aberto = false;
+                                    }
+                                });
+                            } else {
+                                ui.heading("Nova Transferência (RN-53)");
+                                ui.separator();
+                                egui::ScrollArea::vertical().max_height(screen.height() - 120.0).show(ui, |ui| {
+                                    ui.add_space(6.0);
+                                    ui.label("Conta Origem ID (Débito):");
+                                    ui.add(egui::TextEdit::singleline(&mut self.trf_origem_id).desired_width(ui.available_width()));
+                                    ui.label("Conta Destino ID (Crédito):");
+                                    ui.add(egui::TextEdit::singleline(&mut self.trf_destino_id).desired_width(ui.available_width()));
+                                    ui.label("Valor:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.trf_valor).desired_width(ui.available_width()));
+                                    ui.label("Histórico:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.trf_hist)
+                                            .hint_text("Motivo da transferência")
+                                            .desired_width(ui.available_width()),
+                                    );
+                                });
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    if ui.add(egui::Button::new("Transferir").fill(ACCENT)).clicked() {
+                                        let orig_id = self.trf_origem_id.trim().parse::<u64>().unwrap_or(1).max(1);
+                                        let dest_id = self.trf_destino_id.trim().parse::<u64>().unwrap_or(2).max(1);
+                                        let valor = self.trf_valor.trim().replace(',', ".").parse::<f64>().unwrap_or(0.0);
+                                        match self.sysfin.transferir_entre_contas(
+                                            1,
+                                            orig_id,
+                                            dest_id,
+                                            valor,
+                                            &self.trf_hist,
+                                        ) {
+                                            Ok((deb, cred, mut trf)) => {
+                                                let mut id_final = trf.id;
+                                                let mut db_err = None;
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    let mut deb_final = deb.id;
+                                                    let mut cred_final = cred.id;
+                                                    match inserir_lancamento_conta(client, &deb) {
+                                                        Ok(db_id) => {
+                                                            deb_final = reatribuir_id_vec(
+                                                                &mut self.sysfin.lancamentos,
+                                                                deb.id,
+                                                                db_id as u64,
+                                                                |item| item.id,
+                                                                |item, nid| item.id = nid,
+                                                            );
+                                                        }
+                                                        Err(e) => db_err = Some(e.to_string()),
+                                                    }
+                                                    if db_err.is_none() {
+                                                        match inserir_lancamento_conta(client, &cred) {
+                                                            Ok(db_id) => {
+                                                                cred_final = reatribuir_id_vec(
+                                                                    &mut self.sysfin.lancamentos,
+                                                                    cred.id,
+                                                                    db_id as u64,
+                                                                    |item| item.id,
+                                                                    |item, nid| item.id = nid,
+                                                                );
+                                                            }
+                                                            Err(e) => db_err = Some(e.to_string()),
+                                                        }
+                                                    }
+                                                    if db_err.is_none() {
+                                                        trf.lancamento_debito_id = deb_final;
+                                                        trf.lancamento_credito_id = cred_final;
+                                                        if let Some(t_mem) = self
+                                                            .sysfin
+                                                            .transferencias
+                                                            .iter_mut()
+                                                            .rev()
+                                                            .find(|x| x.id == trf.id)
+                                                        {
+                                                            t_mem.lancamento_debito_id = deb_final;
+                                                            t_mem.lancamento_credito_id = cred_final;
+                                                        }
+                                                        match inserir_transferencia_contas(client, &trf) {
+                                                            Ok(db_id) => {
+                                                                id_final = reatribuir_id_vec(
+                                                                    &mut self.sysfin.transferencias,
+                                                                    trf.id,
+                                                                    db_id as u64,
+                                                                    |item| item.id,
+                                                                    |item, nid| item.id = nid,
+                                                                );
+                                                            }
+                                                            Err(e) => db_err = Some(e.to_string()),
+                                                        }
+                                                    }
+                                                    self.sysfin.sincronizar_ids();
+                                                }
+                                                self.mensagem_status = aplicar_aviso_db(
+                                                    format!(
+                                                        "Transferência #{} registrada (Conta #{} -> Conta #{}).",
+                                                        id_final, orig_id, dest_id
+                                                    ),
                                                     db_err,
                                                 );
                                                 self.fin_drawer_aberto = false;

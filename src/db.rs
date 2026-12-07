@@ -6,7 +6,10 @@ use crate::syscad::{CadastroUnificado, Empresa, PapelCadastro, PermissoesProgram
 use crate::syscrm::{EstagioFunil, InteracaoCrm, OportunidadeCrm};
 use crate::sysctb::{CenarioFinanceiro, ClassificacaoConta};
 use crate::sysestq::{Almoxarifado, ProdutoEstq, SaldoAlmoxarifado, SaldoGeralProduto};
-use crate::sysfin::{Duplicata, LancamentoConta, NaturezaLancamento, StatusDuplicata, TipoLancamento};
+use crate::sysfin::{
+    Duplicata, LancamentoConta, NaturezaLancamento, StatusDuplicata, TipoLancamento,
+    TransferenciaContas,
+};
 use crate::sysped::{
     HistoricoPedido, ItemPedidoComercial, ParcelaPedido, PedidoComercial, StatusPedido, TipoPedido,
 };
@@ -198,6 +201,17 @@ CREATE TABLE IF NOT EXISTS contas_lancamentos (
     pedido_id BIGINT,
     tipo TEXT NOT NULL,
     natureza TEXT NOT NULL,
+    valor DOUBLE PRECISION NOT NULL,
+    historico TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS contas_lancamentos_trf (
+    id BIGSERIAL PRIMARY KEY,
+    empresa_id BIGINT NOT NULL,
+    conta_origem_id BIGINT NOT NULL,
+    conta_destino_id BIGINT NOT NULL,
+    lancamento_debito_id BIGINT NOT NULL REFERENCES contas_lancamentos(id) ON DELETE CASCADE,
+    lancamento_credito_id BIGINT NOT NULL REFERENCES contas_lancamentos(id) ON DELETE CASCADE,
     valor DOUBLE PRECISION NOT NULL,
     historico TEXT NOT NULL
 );
@@ -1881,6 +1895,67 @@ pub fn listar_lancamentos_conta(
         .collect())
 }
 
+/// Atualiza o tipo de um pedido comercial no PostgreSQL (ex.: promoção `Orcamento` -> `Venda`, RN-50).
+pub fn atualizar_tipo_pedido(
+    client: &mut Client,
+    pedido_id: i64,
+    tipo: &str,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "UPDATE pedidos SET tipo = $1 WHERE id = $2",
+        &[&tipo, &pedido_id],
+    )?;
+    Ok(())
+}
+
+/// Insere uma transferência amarrada entre contas (`CONTAS_LANCAMENTOS_TRF` — RN-53) e retorna o ID gerado.
+pub fn inserir_transferencia_contas(
+    client: &mut Client,
+    t: &TransferenciaContas,
+) -> Result<i64, postgres::Error> {
+    let empresa_id = t.empresa_id as i64;
+    let conta_origem_id = t.conta_origem_id as i64;
+    let conta_destino_id = t.conta_destino_id as i64;
+    let lancamento_debito_id = t.lancamento_debito_id as i64;
+    let lancamento_credito_id = t.lancamento_credito_id as i64;
+    let row = client.query_one(
+        "INSERT INTO contas_lancamentos_trf (empresa_id, conta_origem_id, conta_destino_id, lancamento_debito_id, lancamento_credito_id, valor, historico) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+        &[
+            &empresa_id,
+            &conta_origem_id,
+            &conta_destino_id,
+            &lancamento_debito_id,
+            &lancamento_credito_id,
+            &t.valor,
+            &t.historico,
+        ],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Lista todas as transferências amarradas entre contas (`CONTAS_LANCAMENTOS_TRF`) ordenadas por ID.
+pub fn listar_transferencias_contas(
+    client: &mut Client,
+) -> Result<Vec<TransferenciaContas>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, empresa_id, conta_origem_id, conta_destino_id, lancamento_debito_id, lancamento_credito_id, valor, historico FROM contas_lancamentos_trf ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| TransferenciaContas {
+            id: r.get::<_, i64>(0) as u64,
+            empresa_id: r.get::<_, i64>(1) as u64,
+            conta_origem_id: r.get::<_, i64>(2) as u64,
+            conta_destino_id: r.get::<_, i64>(3) as u64,
+            lancamento_debito_id: r.get::<_, i64>(4) as u64,
+            lancamento_credito_id: r.get::<_, i64>(5) as u64,
+            valor: r.get(6),
+            historico: r.get(7),
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1901,6 +1976,7 @@ mod tests {
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS pedidos_historicos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS duplicatas"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS contas_lancamentos"));
+        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS contas_lancamentos_trf"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS ordens_servico_insumos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS manifestos_conhecimentos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS oportunidades_crm_interacoes"));

@@ -250,6 +250,27 @@ impl SysPedService {
         Ok(())
     }
 
+    /// Promove um Orçamento em aberto para Pedido de Venda (`STP_PROMOVE_PEDIDO` — RN-50/RN-51).
+    pub fn promover_orcamento(
+        &mut self,
+        pedido_id: u64,
+        operador: &str,
+    ) -> Result<(), SysPedError> {
+        let ped = self
+            .pedidos
+            .get_mut(&pedido_id)
+            .ok_or(SysPedError::PedidoNaoEncontrado)?;
+        if ped.tipo != TipoPedido::Orcamento || ped.status != StatusPedido::Aberto {
+            return Err(SysPedError::TransicaoInvalida);
+        }
+        ped.tipo = TipoPedido::Venda;
+        ped.historico.push(HistoricoPedido {
+            evento: "Promoção de orçamento para pedido".to_string(),
+            operador: operador.to_string(),
+        });
+        Ok(())
+    }
+
     pub fn sincronizar_ids(&mut self) {
         if let Some(&max_id) = self.pedidos.keys().max() {
             self.next_id = self.next_id.max(max_id + 1);
@@ -352,5 +373,34 @@ mod tests {
             )
             .unwrap();
         assert_eq!(p3.id, p2.id + 1);
+    }
+
+    #[test]
+    fn promove_orcamento_para_venda_e_bloqueia_outros_tipos() {
+        let mut svc = SysPedService::new();
+        let orc = svc
+            .criar_pedido(
+                1,
+                10,
+                TipoPedido::Orcamento,
+                vec![ItemPedidoComercial {
+                    produto_id: 1,
+                    quantidade: 1.0,
+                    valor_unitario: 150.0,
+                    desconto: 0.0,
+                }],
+                "admin",
+            )
+            .unwrap();
+        svc.promover_orcamento(orc.id, "admin").unwrap();
+        let salvo = svc.pedidos.get(&orc.id).unwrap();
+        assert_eq!(salvo.tipo, TipoPedido::Venda);
+        assert_eq!(salvo.historico.len(), 2);
+
+        // Já promovido para Venda: não pode promover novamente (RN-51)
+        assert_eq!(
+            svc.promover_orcamento(orc.id, "admin"),
+            Err(SysPedError::TransicaoInvalida)
+        );
     }
 }
