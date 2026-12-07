@@ -6,7 +6,7 @@ use crate::syscad::{CadastroUnificado, Empresa, PapelCadastro, PermissoesProgram
 use crate::syscrm::{EstagioFunil, InteracaoCrm, OportunidadeCrm};
 use crate::sysctb::{CenarioFinanceiro, ClassificacaoConta};
 use crate::sysestq::{Almoxarifado, ProdutoEstq, SaldoAlmoxarifado, SaldoGeralProduto};
-use crate::sysfin::{Duplicata, StatusDuplicata};
+use crate::sysfin::{Duplicata, LancamentoConta, NaturezaLancamento, StatusDuplicata, TipoLancamento};
 use crate::sysped::{
     HistoricoPedido, ItemPedidoComercial, ParcelaPedido, PedidoComercial, StatusPedido, TipoPedido,
 };
@@ -190,6 +190,17 @@ CREATE TABLE IF NOT EXISTS duplicatas (
 );
 ALTER TABLE duplicatas ADD COLUMN IF NOT EXISTS numero_boleto TEXT NOT NULL DEFAULT '';
 ALTER TABLE duplicatas ADD COLUMN IF NOT EXISTS data_vencimento TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS contas_lancamentos (
+    id BIGSERIAL PRIMARY KEY,
+    empresa_id BIGINT NOT NULL,
+    conta_id BIGINT NOT NULL,
+    pedido_id BIGINT,
+    tipo TEXT NOT NULL,
+    natureza TEXT NOT NULL,
+    valor DOUBLE PRECISION NOT NULL,
+    historico TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS ordens_servico (
     id BIGSERIAL PRIMARY KEY,
@@ -1806,6 +1817,70 @@ pub fn listar_itens_vendas_pdv(
     Ok(mapa)
 }
 
+/// Insere um lançamento financeiro (`CONTAS_LANCAMENTOS` / `SysBcCx`) no PostgreSQL e retorna o ID gerado.
+pub fn inserir_lancamento_conta(
+    client: &mut Client,
+    l: &LancamentoConta,
+) -> Result<i64, postgres::Error> {
+    let empresa_id = l.empresa_id as i64;
+    let conta_id = l.conta_id as i64;
+    let pedido_id = l.pedido_id.map(|p| p as i64);
+    let tipo_str = l.tipo.as_str();
+    let nat_str = l.natureza.as_str();
+    let row = client.query_one(
+        "INSERT INTO contas_lancamentos (empresa_id, conta_id, pedido_id, tipo, natureza, valor, historico) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+        &[
+            &empresa_id,
+            &conta_id,
+            &pedido_id,
+            &tipo_str,
+            &nat_str,
+            &l.valor,
+            &l.historico,
+        ],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Remove previsões financeiras (`atPrevision`) vinculadas a um pedido antes de recriar ou liquidar.
+pub fn remover_previsoes_pedido(
+    client: &mut Client,
+    pedido_id: i64,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "DELETE FROM contas_lancamentos WHERE pedido_id = $1 AND tipo = 'Previsao'",
+        &[&pedido_id],
+    )?;
+    Ok(())
+}
+
+/// Lista todos os lançamentos financeiros (`CONTAS_LANCAMENTOS`) ordenados por ID.
+pub fn listar_lancamentos_conta(
+    client: &mut Client,
+) -> Result<Vec<LancamentoConta>, postgres::Error> {
+    let rows = client.query(
+        "SELECT id, empresa_id, conta_id, pedido_id, tipo, natureza, valor, historico FROM contas_lancamentos ORDER BY id",
+        &[],
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let tipo_str: String = r.get(4);
+            let nat_str: String = r.get(5);
+            LancamentoConta {
+                id: r.get::<_, i64>(0) as u64,
+                empresa_id: r.get::<_, i64>(1) as u64,
+                conta_id: r.get::<_, i64>(2) as u64,
+                pedido_id: r.get::<_, Option<i64>>(3).map(|p| p as u64),
+                tipo: TipoLancamento::from_str_db(&tipo_str),
+                natureza: NaturezaLancamento::from_str_db(&nat_str),
+                valor: r.get(6),
+                historico: r.get(7),
+            }
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1825,6 +1900,7 @@ mod tests {
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS pedidos_parcelas"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS pedidos_historicos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS duplicatas"));
+        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS contas_lancamentos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS ordens_servico_insumos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS manifestos_conhecimentos"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS oportunidades_crm_interacoes"));

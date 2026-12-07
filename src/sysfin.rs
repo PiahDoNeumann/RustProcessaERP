@@ -35,10 +35,42 @@ pub enum TipoLancamento {
     Previsao, // atPrevision: apagado e recriado a cada mudança no pedido/OS
 }
 
+impl TipoLancamento {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TipoLancamento::Efetivo => "Efetivo",
+            TipoLancamento::Previsao => "Previsao",
+        }
+    }
+
+    pub fn from_str_db(s: &str) -> Self {
+        match s {
+            "Previsao" => TipoLancamento::Previsao,
+            _ => TipoLancamento::Efetivo,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NaturezaLancamento {
     Credito,
     Debito,
+}
+
+impl NaturezaLancamento {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            NaturezaLancamento::Credito => "Credito",
+            NaturezaLancamento::Debito => "Debito",
+        }
+    }
+
+    pub fn from_str_db(s: &str) -> Self {
+        match s {
+            "Debito" => NaturezaLancamento::Debito,
+            _ => NaturezaLancamento::Credito,
+        }
+    }
 }
 
 /// Título a receber gerado no faturamento (`DUPLICATAS`).
@@ -153,6 +185,9 @@ impl SysFinService {
         }
         dup.status = StatusDuplicata::Paga;
 
+        if self.next_lanc_id == 0 {
+            self.next_lanc_id = 1;
+        }
         let lanc_id = self.next_lanc_id;
         self.next_lanc_id += 1;
         let lanc = LancamentoConta {
@@ -164,6 +199,39 @@ impl SysFinService {
             natureza: NaturezaLancamento::Credito,
             valor: dup.valor,
             historico: format!("Baixa duplicata #{} (Pedido #{})", dup.id, dup.pedido_id),
+        };
+        self.lancamentos.push(lanc.clone());
+        Ok(lanc)
+    }
+
+    /// Registra um lançamento avulso (`CONTAS_LANCAMENTOS`) na conta.
+    pub fn registrar_lancamento(
+        &mut self,
+        empresa_id: u64,
+        conta_id: u64,
+        pedido_id: Option<u64>,
+        tipo: TipoLancamento,
+        natureza: NaturezaLancamento,
+        valor: f64,
+        historico: &str,
+    ) -> Result<LancamentoConta, SysFinError> {
+        if valor <= 0.0 {
+            return Err(SysFinError::ValorInvalido);
+        }
+        if self.next_lanc_id == 0 {
+            self.next_lanc_id = 1;
+        }
+        let lanc_id = self.next_lanc_id;
+        self.next_lanc_id += 1;
+        let lanc = LancamentoConta {
+            id: lanc_id,
+            empresa_id,
+            conta_id,
+            pedido_id,
+            tipo,
+            natureza,
+            valor,
+            historico: historico.trim().to_string(),
         };
         self.lancamentos.push(lanc.clone());
         Ok(lanc)
@@ -181,6 +249,9 @@ impl SysFinService {
             !(l.pedido_id == Some(pedido_id) && l.tipo == TipoLancamento::Previsao)
         });
         if valor > 0.0 {
+            if self.next_lanc_id == 0 {
+                self.next_lanc_id = 1;
+            }
             let lanc_id = self.next_lanc_id;
             self.next_lanc_id += 1;
             self.lancamentos.push(LancamentoConta {
@@ -200,6 +271,9 @@ impl SysFinService {
         if let Some(&max_id) = self.duplicatas.keys().max() {
             self.next_dup_id = self.next_dup_id.max(max_id + 1);
         }
+        if let Some(max_lanc) = self.lancamentos.iter().map(|l| l.id).max() {
+            self.next_lanc_id = self.next_lanc_id.max(max_lanc + 1);
+        }
     }
 }
 
@@ -217,5 +291,27 @@ mod tests {
         let lanc = fin.baixar_duplicata(dup.id, 1).unwrap();
         assert_eq!(lanc.tipo, TipoLancamento::Efetivo);
         assert_eq!(fin.duplicatas.get(&dup.id).unwrap().status, StatusDuplicata::Paga);
+    }
+
+    #[test]
+    fn registra_lancamento_avulso_e_sincroniza_ids() {
+        let mut fin = SysFinService::new();
+        assert_eq!(
+            fin.registrar_lancamento(1, 1, None, TipoLancamento::Efetivo, NaturezaLancamento::Debito, 0.0, "Zero"),
+            Err(SysFinError::ValorInvalido)
+        );
+        let l1 = fin
+            .registrar_lancamento(1, 2, None, TipoLancamento::Efetivo, NaturezaLancamento::Debito, 80.0, "Energia")
+            .unwrap();
+        assert_eq!(l1.natureza, NaturezaLancamento::Debito);
+        assert_eq!(NaturezaLancamento::from_str_db(l1.natureza.as_str()), NaturezaLancamento::Debito);
+        assert_eq!(TipoLancamento::from_str_db(l1.tipo.as_str()), TipoLancamento::Efetivo);
+
+        fin.lancamentos[0].id = 50;
+        fin.sincronizar_ids();
+        let l2 = fin
+            .registrar_lancamento(1, 2, None, TipoLancamento::Previsao, NaturezaLancamento::Credito, 120.0, "Prev")
+            .unwrap();
+        assert_eq!(l2.id, 51);
     }
 }

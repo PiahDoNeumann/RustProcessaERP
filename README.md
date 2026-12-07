@@ -1,6 +1,6 @@
 # RustProcessaERP
 
-**Versão atual:** `v0.6.0`
+**Versão atual:** `v0.7.0`
 
 Clone moderno e nativo em **Rust + `egui` (`eframe`)** do legado `DelphiProcessaERP`, com interface escura limpa inspirada no ZapFast, formulários em painéis modais **SlideOver** e persistência híbrida (**PostgreSQL** com fallback automático para `erp_data.json`).
 
@@ -10,10 +10,10 @@ Clone moderno e nativo em **Rust + `egui` (`eframe`)** do legado `DelphiProcessa
 
 | Módulo | Subsistema | Funcionalidades Principais |
 |---|---|---|
-| **SysMan / SysCad** | Cadastros, Empresas & Operadores | Multiempresa, Cadastro Unificado multipapel (Cliente, Fornecedor, Funcionário, Representante) e Gestão de Operadores (`OPERADORES`) com perfil, empresa padrão e limite de desconto |
-| **SysEstq** | Produtos & Estoque | Cadastro de produtos (`REF_PROD`, `DSC_PROD`, `DSC_PROD_RED`, fator de conversão, flag de estoque negativo), almoxarifados e motor atômico de 4 saldos por almoxarifado + 5 saldos gerais |
-| **SysPed** | Pedidos Comerciais | Ciclo `Aberto` → `Liberado` → `Faturado` / `Cancelado` com geração automática de duplicata no financeiro ao faturar |
-| **SysFin** | Financeiro | Emissão e baixa de duplicatas (`NUM_BOL`, `DTA_VENC`), cancelamento e lançamentos em contas |
+| **SysMan / SysCad** | Cadastros, Empresas & Operadores | Multiempresa, Cadastro Unificado multipapel (`cadastros_papeis`), Gestão de Operadores (`OPERADORES`) e Matriz Granular de Permissões (`ACESSOS`: `VIS`, `BRW`, `FND`, `INS`, `UPD`, `DEL`) |
+| **SysEstq** | Produtos & Estoque | Cadastro de produtos (`REF_PROD`, `DSC_PROD`, `DSC_PROD_RED`, fator de conversão, flag de estoque negativo), almoxarifados e motor atômico de 4 saldos por almoxarifado (`produtos_estoques`) + 5 saldos gerais (`produtos_custos`) |
+| **SysPed** | Pedidos Comerciais | Ciclo `Aberto` → `Liberado` → `Faturado` / `Cancelado` com itens, parcelas, histórico, previsão automática no liberar e geração de duplicata ao faturar |
+| **SysFin** | Financeiro (`SysFat` + `SysBcCx`) | Emissão e baixa de duplicatas (`NUM_BOL`, `DTA_VENC`), cancelamento e Lançamentos/Previsões em Contas (`contas_lancamentos`) com saldo efetivo e previsão líquida |
 | **SysSrv** | Ordens de Serviço | Abertura de OS com insumos, prazos e controle de fluxo de status |
 | **SysCtb** | Contábil | Plano de contas em árvore com propagação de saldo e cenário financeiro base único por empresa |
 | **SysTrans** | Transportes | Manifestos rodoviários/aéreos/fluviais/próprios, motorista, despacho, entrega e cancelamento |
@@ -28,7 +28,7 @@ Clone moderno e nativo em **Rust + `egui` (`eframe`)** do legado `DelphiProcessa
 
 - **CNPJ Alfanumérico (padrão 2026):** Aceita letras e dígitos em maiúsculas (`AA.AAA.AAA/AAAA-00`), persistindo apenas o valor limpo (sem máscara) no PostgreSQL/JSON e formatando apenas na camada de apresentação.
 - **Cadastro Unificado Multipapel (`CADASTROS`):** Um mesmo CPF/CNPJ pode acumular múltiplos papéis simultaneamente por empresa.
-- **Sincronização PostgreSQL em Tempo Real:** Todas as inserções sincronizam imediatamente o `BIGSERIAL` (`RETURNING id`) retornado pelo PostgreSQL com o estado em memória e notificam eventuais falhas de gravação na barra de status.
+- **Persistência 100% Relacional no PostgreSQL:** Todas as tabelas centrais e filhas (`acessos`, `cadastros_papeis`, `produtos_estoques`, `produtos_custos`, `pedidos_itens`, `pedidos_parcelas`, `pedidos_historicos`, `contas_lancamentos`, `ordens_servico_insumos`, `manifestos_conhecimentos`, `oportunidades_crm_interacoes`, `vendas_pdv_itens`) são persistidas e hidratadas automaticamente, sincronizando o `BIGSERIAL` (`RETURNING id`) em tempo real.
 - **UI SlideOver Modal:** Listagens limpas com busca/ordenação e formulários laterais direitos em `Order::Foreground`, com bloqueio de fundo e fechamento via clique externo ou `Esc`.
 
 ---
