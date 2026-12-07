@@ -51,6 +51,16 @@ pub struct ItemFichaTecnica {
     pub quantidade: f64,
 }
 
+/// Linha resultante da explosão recursiva da árvore de peças (`SysPCP` / `SysTec` — RN-39).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinhaExplosaoBom {
+    pub nivel: usize,
+    pub produto_pai_id: u64,
+    pub peca_id: u64,
+    pub qtd_por_peca: f64,
+    pub qtd_gerada: f64,
+}
+
 /// `SysEvt`: evento (`EVENTOS` — feiras/congressos).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evento {
@@ -172,6 +182,81 @@ impl SysExtService {
         true
     }
 
+    /// Clona integralmente os componentes diretos da ficha técnica de `origem_pai_id` para `destino_pai_id` (RN-15).
+    pub fn clonar_ficha_tecnica(
+        &mut self,
+        origem_pai_id: u64,
+        destino_pai_id: u64,
+    ) -> Vec<ItemFichaTecnica> {
+        if origem_pai_id == destino_pai_id {
+            return Vec::new();
+        }
+        let candidatos: Vec<(u64, f64)> = self
+            .fichas_tecnicas
+            .iter()
+            .filter(|i| i.produto_pai_id == origem_pai_id)
+            .map(|i| (i.peca_id, i.quantidade))
+            .collect();
+        let mut clonados = Vec::new();
+        for (peca_id, qtd) in candidatos {
+            let ja_existe = self
+                .fichas_tecnicas
+                .iter()
+                .any(|i| i.produto_pai_id == destino_pai_id && i.peca_id == peca_id);
+            if !ja_existe && self.adicionar_peca_ficha(destino_pai_id, peca_id, qtd) {
+                clonados.push(ItemFichaTecnica {
+                    produto_pai_id: destino_pai_id,
+                    peca_id,
+                    quantidade: qtd,
+                });
+            }
+        }
+        clonados
+    }
+
+    /// Explode recursivamente a árvore de engenharia (`RN-39`) com nível, quantidade por peça e quantidade gerada.
+    pub fn explodir_arvore_pecas(
+        &self,
+        produto_pai_id: u64,
+        quantidade_base: f64,
+    ) -> Vec<LinhaExplosaoBom> {
+        let base = if quantidade_base <= 0.0 {
+            1.0
+        } else {
+            quantidade_base
+        };
+        let mut resultado = Vec::new();
+        let mut caminho = HashSet::new();
+        caminho.insert(produto_pai_id);
+        self.explodir_recursivo(produto_pai_id, base, 1, &mut caminho, &mut resultado);
+        resultado
+    }
+
+    fn explodir_recursivo(
+        &self,
+        atual_pai: u64,
+        qtd_acumulada: f64,
+        nivel: usize,
+        caminho: &mut HashSet<u64>,
+        saida: &mut Vec<LinhaExplosaoBom>,
+    ) {
+        for item in &self.fichas_tecnicas {
+            if item.produto_pai_id == atual_pai && !caminho.contains(&item.peca_id) {
+                let qtd_gerada = qtd_acumulada * item.quantidade;
+                saida.push(LinhaExplosaoBom {
+                    nivel,
+                    produto_pai_id: atual_pai,
+                    peca_id: item.peca_id,
+                    qtd_por_peca: item.quantidade,
+                    qtd_gerada,
+                });
+                caminho.insert(item.peca_id);
+                self.explodir_recursivo(item.peca_id, qtd_gerada, nivel + 1, caminho, saida);
+                caminho.remove(&item.peca_id);
+            }
+        }
+    }
+
     pub fn aprovar_cotacao(&mut self, id: u64) -> bool {
         if let Some(c) = self.cotacoes.get_mut(&id) {
             c.aprovada = true;
@@ -260,5 +345,29 @@ mod tests {
         ext.sincronizar_ids();
         let next = ext.criar_evento("Novo");
         assert!(next.id > ev.id);
+    }
+
+    #[test]
+    fn clona_ficha_tecnica_rn15_e_explode_arvore_recursiva_rn39() {
+        let mut ext = SysExtService::new();
+        assert!(ext.adicionar_peca_ficha(10, 20, 2.0));
+        assert!(ext.adicionar_peca_ficha(20, 30, 3.0));
+
+        let explosao = ext.explodir_arvore_pecas(10, 5.0);
+        assert_eq!(explosao.len(), 2);
+        assert_eq!(explosao[0].nivel, 1);
+        assert_eq!(explosao[0].peca_id, 20);
+        assert_eq!(explosao[0].qtd_gerada, 10.0);
+        assert_eq!(explosao[1].nivel, 2);
+        assert_eq!(explosao[1].peca_id, 30);
+        assert_eq!(explosao[1].qtd_gerada, 30.0);
+
+        let clonados = ext.clonar_ficha_tecnica(10, 99);
+        assert_eq!(clonados.len(), 1);
+        assert_eq!(clonados[0].produto_pai_id, 99);
+        assert_eq!(clonados[0].peca_id, 20);
+        let explosao_clone = ext.explodir_arvore_pecas(99, 2.0);
+        assert_eq!(explosao_clone.len(), 2);
+        assert_eq!(explosao_clone[1].qtd_gerada, 12.0);
     }
 }

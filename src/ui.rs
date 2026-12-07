@@ -10,9 +10,9 @@ use crate::db::{
     atualizar_ativo_cadastro, atualizar_ativo_operador, atualizar_ativo_produto,
     atualizar_cadastro, atualizar_caixa_pdv, atualizar_cotacao_aprovada, atualizar_empresa,
     atualizar_estagio_crm, atualizar_evento_inscritos, atualizar_ordem_producao_concluida,
-    atualizar_produto, atualizar_saldo_conta, atualizar_status_duplicata,
-    atualizar_status_manifesto, atualizar_status_ordem_servico, atualizar_status_pedido,
-    atualizar_tipo_pedido, conectar_e_migrar, inserir_acabamento, inserir_almoxarifado,
+    atualizar_pagamento_duplicata, atualizar_produto, atualizar_saldo_conta,
+    atualizar_status_duplicata, atualizar_status_manifesto, atualizar_status_ordem_servico,
+    atualizar_status_pedido, atualizar_tipo_pedido, conectar_e_migrar, inserir_acabamento, inserir_almoxarifado,
     inserir_cadastro, inserir_caixa_pdv, inserir_cenario_financeiro,
     inserir_conhecimento_manifesto, inserir_conta_classificacao, inserir_cotacao_compra,
     inserir_duplicata, inserir_empresa, inserir_evento, inserir_historico_os,
@@ -37,9 +37,9 @@ use crate::syscad::{
 };
 use crate::syscrm::{EstagioFunil, SysCrmService};
 use crate::sysctb::SysCtbService;
-use crate::sysestq::{SysEstqService, TipoMovimentacaoEstoque, TipoOperacaoEstoque};
+use crate::sysestq::{SysEstqService, TipoMovimentacaoEstoque};
 use crate::sysext::SysExtService;
-use crate::sysfin::{NaturezaLancamento, SysFinService, TipoLancamento};
+use crate::sysfin::{NaturezaLancamento, StatusDuplicata, SysFinService, TipoLancamento};
 use crate::sysped::{ItemPedidoComercial, ParcelaPedido, StatusPedido, SysPedService, TipoPedido};
 use crate::syssrv::{
     calcular_quantidade_dimensional, validar_datas_os, InsumoOS, StatusOrdemServico, SysSrvService,
@@ -235,6 +235,7 @@ pub struct ErpApp {
     mov_prod_id: String,
     mov_almox_id: String,
     mov_qtd: String,
+    mov_tipo_idx: usize,
 
     // SysPed
     ped_drawer_aberto: bool,
@@ -252,6 +253,8 @@ pub struct ErpApp {
     // SysFin
     sysfin_subaba: usize, // 0 = Duplicatas (SysFat), 1 = Lançamentos (SysBcCx), 2 = Transferências (RN-53)
     fin_drawer_aberto: bool,
+    fin_parcial_dup_id: Option<u64>,
+    fin_parcial_valor: String,
     fin_filtro: String,
     fin_ped_id: String,
     fin_cad_id: String,
@@ -337,6 +340,10 @@ pub struct ErpApp {
     ext_tec_pai_id: String,
     ext_tec_peca_id: String,
     ext_tec_qtd: String,
+    ext_clone_orig_id: String,
+    ext_clone_dest_id: String,
+    ext_bom_pai_id: String,
+    ext_bom_qtd: String,
     ext_evt_nome: String,
     ext_evt_inscrito_id: String,
 }
@@ -630,6 +637,7 @@ impl Default for ErpApp {
             mov_prod_id: "1".to_string(),
             mov_almox_id: "1".to_string(),
             mov_qtd: "1".to_string(),
+            mov_tipo_idx: 0,
             ped_drawer_aberto: false,
             ped_filtro: String::new(),
             ped_tipo: TipoPedido::Venda,
@@ -643,6 +651,8 @@ impl Default for ErpApp {
             ped_entr_parc: false,
             sysfin_subaba: 0,
             fin_drawer_aberto: false,
+            fin_parcial_dup_id: None,
+            fin_parcial_valor: "50.00".to_string(),
             fin_filtro: String::new(),
             fin_ped_id: "1".to_string(),
             fin_cad_id: "1".to_string(),
@@ -716,6 +726,10 @@ impl Default for ErpApp {
             ext_tec_pai_id: "1".to_string(),
             ext_tec_peca_id: "2".to_string(),
             ext_tec_qtd: "1".to_string(),
+            ext_clone_orig_id: "1".to_string(),
+            ext_clone_dest_id: "2".to_string(),
+            ext_bom_pai_id: "1".to_string(),
+            ext_bom_qtd: "1".to_string(),
             ext_evt_nome: String::new(),
             ext_evt_inscrito_id: "1".to_string(),
         }
@@ -1405,26 +1419,33 @@ impl eframe::App for ErpApp {
                                 });
                                 ui.separator();
                                 ui.horizontal(|ui| {
+                                    let catalogo = TipoMovimentacaoEstoque::catalogo_padrao();
+                                    let idx = self.mov_tipo_idx.min(catalogo.len().saturating_sub(1));
                                     ui.label("Prod ID:");
-                                    ui.add(egui::TextEdit::singleline(&mut self.mov_prod_id).desired_width(50.0));
+                                    ui.add(egui::TextEdit::singleline(&mut self.mov_prod_id).desired_width(45.0));
                                     ui.label("Almox ID:");
-                                    ui.add(egui::TextEdit::singleline(&mut self.mov_almox_id).desired_width(50.0));
+                                    ui.add(egui::TextEdit::singleline(&mut self.mov_almox_id).desired_width(45.0));
                                     ui.label("Qtd:");
-                                    ui.add(egui::TextEdit::singleline(&mut self.mov_qtd).desired_width(60.0));
-                                    if ui.add(egui::Button::new("Entrada Física").fill(ACCENT)).clicked() {
+                                    ui.add(egui::TextEdit::singleline(&mut self.mov_qtd).desired_width(55.0));
+                                    egui::ComboBox::from_id_salt("cb_tipo_mov_rn43")
+                                        .selected_text(&catalogo[idx].descricao)
+                                        .show_ui(ui, |ui| {
+                                            for (i, t) in catalogo.iter().enumerate() {
+                                                ui.selectable_value(&mut self.mov_tipo_idx, i, &t.descricao);
+                                            }
+                                        });
+                                    if ui
+                                        .add_enabled(
+                                            self.pode_upd("SysEstq"),
+                                            egui::Button::new("Movimentar (RN-43)").fill(ACCENT),
+                                        )
+                                        .clicked()
+                                    {
                                         let pid = self.mov_prod_id.parse::<u64>().unwrap_or(1);
                                         let aid = self.mov_almox_id.parse::<u64>().unwrap_or(1);
-                                        let qtd = self.mov_qtd.parse::<f64>().unwrap_or(0.0);
-                                        let tipo = TipoMovimentacaoEstoque {
-                                            codigo: "ENT".into(),
-                                            descricao: "Entrada".into(),
-                                            op_fisico: TipoOperacaoEstoque::Soma,
-                                            op_reserva: TipoOperacaoEstoque::Nenhuma,
-                                            op_garantia: TipoOperacaoEstoque::Nenhuma,
-                                            op_quarentena: TipoOperacaoEstoque::Nenhuma,
-                                            op_pedido_aberto: TipoOperacaoEstoque::Nenhuma,
-                                        };
-                                        match self.sysestq.movimentar(pid, aid, qtd, &tipo) {
+                                        let qtd = self.mov_qtd.trim().replace(',', ".").parse::<f64>().unwrap_or(0.0);
+                                        let tipo = &catalogo[self.mov_tipo_idx.min(catalogo.len().saturating_sub(1))];
+                                        match self.sysestq.movimentar(pid, aid, qtd, tipo) {
                                             Ok(()) => {
                                                 let mut db_err = None;
                                                 let s_almox = self.sysestq.saldos_almox.get(&(pid, aid)).cloned();
@@ -1442,7 +1463,7 @@ impl eframe::App for ErpApp {
                                                     }
                                                 }
                                                 self.mensagem_status = aplicar_aviso_db(
-                                                    "Movimentação registrada.".to_string(),
+                                                    format!("Movimentação '{}' registrada.", tipo.codigo),
                                                     db_err,
                                                 );
                                                 self.salvar_dados();
@@ -1735,6 +1756,7 @@ impl eframe::App for ErpApp {
                                 if ui.add_enabled(self.pode_ins("SysFin"), egui::Button::new(btn_lbl).fill(ACCENT)).clicked() {
                                     match self.sysfin_subaba {
                                         0 => {
+                                            self.fin_parcial_dup_id = None;
                                             self.fin_num_bol.clear();
                                             self.fin_dta_venc.clear();
                                         }
@@ -1772,13 +1794,16 @@ impl eframe::App for ErpApp {
                                 let mut dups_ord: Vec<_> = self.sysfin.duplicatas.values().cloned().collect();
                                 dups_ord.sort_by_key(|d| d.id);
                                 let mut acao: Option<(u64, AcaoDup)> = None;
+                                let mut abrir_parcial_dup: Option<(u64, f64)> = None;
+                                let can_upd = self.pode_upd("SysFin");
                                 let can_del = self.pode_del("SysFin");
-                                egui::Grid::new("grid_sysfin").striped(true).num_columns(7).show(ui, |ui| {
+                                egui::Grid::new("grid_sysfin").striped(true).num_columns(8).show(ui, |ui| {
                                     ui.strong("ID");
                                     ui.strong("Pedido");
                                     ui.strong("Boleto");
                                     ui.strong("Vencimento");
                                     ui.strong("Valor");
+                                    ui.strong("Pago / Saldo");
                                     ui.strong("Status");
                                     ui.strong("Ações");
                                     ui.end_row();
@@ -1790,30 +1815,70 @@ impl eframe::App for ErpApp {
                                         {
                                             continue;
                                         }
+                                        let status_lbl = if d.flag_parcial && d.status == StatusDuplicata::Aberta {
+                                            "Aberta [PARC]"
+                                        } else {
+                                            d.status.as_str()
+                                        };
                                         ui.label(format!("#{}", d.id));
                                         ui.label(format!("Ped #{}", d.pedido_id));
                                         ui.label(&d.numero_boleto);
                                         ui.label(&d.data_vencimento);
                                         ui.label(format!("R$ {:.2}", d.valor));
-                                        ui.label(d.status.as_str());
+                                        ui.label(format!("R$ {:.2} / R$ {:.2}", d.valor_pago, d.saldo_aberto()));
+                                        ui.label(status_lbl);
                                         ui.horizontal(|ui| {
-                                            if ui.button("Baixar").clicked() {
-                                                acao = Some((d.id, AcaoDup::Baixar));
-                                            }
-                                            if ui.add_enabled(can_del, egui::Button::new("Cancelar")).clicked() {
-                                                acao = Some((d.id, AcaoDup::Cancelar));
+                                            if d.status == StatusDuplicata::Aberta {
+                                                if ui
+                                                    .add_enabled(can_upd, egui::Button::new("Baixa Parcial"))
+                                                    .clicked()
+                                                {
+                                                    abrir_parcial_dup = Some((d.id, d.saldo_aberto()));
+                                                }
+                                                if ui
+                                                    .add_enabled(can_upd, egui::Button::new("Baixar Total"))
+                                                    .clicked()
+                                                {
+                                                    acao = Some((d.id, AcaoDup::Baixar));
+                                                }
+                                                if d.valor_pago <= 0.0
+                                                    && ui
+                                                        .add_enabled(can_del, egui::Button::new("Cancelar"))
+                                                        .clicked()
+                                                {
+                                                    acao = Some((d.id, AcaoDup::Cancelar));
+                                                }
+                                            } else {
+                                                ui.label("-");
                                             }
                                         });
                                         ui.end_row();
                                     }
                                 });
+                                if let Some((dup_id, saldo)) = abrir_parcial_dup {
+                                    self.fin_parcial_dup_id = Some(dup_id);
+                                    self.fin_parcial_valor = format!("{:.2}", (saldo * 0.5).max(1.0).min(saldo));
+                                    self.fin_drawer_aberto = true;
+                                }
                                 if let Some((id, op_dup)) = acao {
                                     match op_dup {
                                         AcaoDup::Baixar => match self.sysfin.baixar_duplicata(id, 1) {
                                             Ok(lanc) => {
+                                                let (vlr_pago, flag_parc) = self
+                                                    .sysfin
+                                                    .duplicatas
+                                                    .get(&id)
+                                                    .map(|d| (d.valor_pago, d.flag_parcial))
+                                                    .unwrap_or((lanc.valor, false));
                                                 let mut db_err = None;
                                                 if let Some(client) = self.db_client.as_mut() {
-                                                    if let Err(e) = atualizar_status_duplicata(client, id as i64, "Paga") {
+                                                    if let Err(e) = atualizar_pagamento_duplicata(
+                                                        client,
+                                                        id as i64,
+                                                        vlr_pago,
+                                                        flag_parc,
+                                                        "Paga",
+                                                    ) {
                                                         db_err = Some(e.to_string());
                                                     }
                                                     match inserir_lancamento_conta(client, &lanc) {
@@ -1833,7 +1898,7 @@ impl eframe::App for ErpApp {
                                                     }
                                                 }
                                                 self.mensagem_status = aplicar_aviso_db(
-                                                    format!("Duplicata #{} baixada e lançamento gerado.", id),
+                                                    format!("Duplicata #{} quitada e lançamento gerado.", id),
                                                     db_err,
                                                 );
                                                 self.salvar_dados();
@@ -2821,6 +2886,51 @@ impl eframe::App for ErpApp {
                                     }
                                 }
                                 4 => {
+                                    ui.horizontal(|ui| {
+                                        ui.label("Clonar de Pai ID:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_clone_orig_id).desired_width(50.0));
+                                        ui.label("-> Destino Pai ID:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_clone_dest_id).desired_width(50.0));
+                                        if ui
+                                            .add_enabled(
+                                                self.pode_ins("SysExt"),
+                                                egui::Button::new("Clonar Ficha (RN-15)").fill(ACCENT),
+                                            )
+                                            .clicked()
+                                        {
+                                            let orig = self.ext_clone_orig_id.trim().parse::<u64>().unwrap_or(1);
+                                            let dest = self.ext_clone_dest_id.trim().parse::<u64>().unwrap_or(2);
+                                            let clonados = self.sysext.clonar_ficha_tecnica(orig, dest);
+                                            if clonados.is_empty() {
+                                                self.mensagem_status = "Nenhum item novo clonado (verifique origem/destino ou ciclos).".to_string();
+                                            } else {
+                                                let mut db_err = None;
+                                                if let Some(client) = self.db_client.as_mut() {
+                                                    for item in &clonados {
+                                                        if let Err(e) = inserir_item_ficha_tecnica(
+                                                            client,
+                                                            item.produto_pai_id as i64,
+                                                            item.peca_id as i64,
+                                                            item.quantidade,
+                                                        ) {
+                                                            db_err.get_or_insert_with(|| e.to_string());
+                                                        }
+                                                    }
+                                                }
+                                                self.mensagem_status = aplicar_aviso_db(
+                                                    format!(
+                                                        "{} componente(s) clonado(s) do Produto #{} para #{}.",
+                                                        clonados.len(),
+                                                        orig,
+                                                        dest
+                                                    ),
+                                                    db_err,
+                                                );
+                                                self.salvar_dados();
+                                            }
+                                        }
+                                    });
+                                    ui.separator();
                                     let mut lista = self.sysext.fichas_tecnicas.clone();
                                     lista.sort_by_key(|i| (i.produto_pai_id, i.peca_id));
                                     egui::Grid::new("grid_sysext_tec").striped(true).num_columns(3).show(ui, |ui| {
@@ -2832,6 +2942,33 @@ impl eframe::App for ErpApp {
                                             ui.label(format!("#{}", item.produto_pai_id));
                                             ui.label(format!("#{}", item.peca_id));
                                             ui.label(format!("{:.2}", item.quantidade));
+                                            ui.end_row();
+                                        }
+                                    });
+                                    ui.add_space(10.0);
+                                    ui.separator();
+                                    ui.horizontal(|ui| {
+                                        ui.strong("Explosão Recursiva BOM (RN-39) — Produto Pai ID:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_bom_pai_id).desired_width(55.0));
+                                        ui.label("Qtd Base:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.ext_bom_qtd).desired_width(60.0));
+                                    });
+                                    let bom_pai = self.ext_bom_pai_id.trim().parse::<u64>().unwrap_or(1);
+                                    let bom_qtd = self.ext_bom_qtd.trim().replace(',', ".").parse::<f64>().unwrap_or(1.0);
+                                    let explosao = self.sysext.explodir_arvore_pecas(bom_pai, bom_qtd);
+                                    egui::Grid::new("grid_sysext_bom_rn39").striped(true).num_columns(5).show(ui, |ui| {
+                                        ui.strong("Nível");
+                                        ui.strong("Pai");
+                                        ui.strong("Peça");
+                                        ui.strong("Qtd/Peça");
+                                        ui.strong("Qtd Gerada");
+                                        ui.end_row();
+                                        for linha in explosao {
+                                            ui.label(format!("N{}", linha.nivel));
+                                            ui.label(format!("#{}", linha.produto_pai_id));
+                                            ui.label(format!("#{}", linha.peca_id));
+                                            ui.label(format!("{:.2}", linha.qtd_por_peca));
+                                            ui.label(format!("{:.2}", linha.qtd_gerada));
                                             ui.end_row();
                                         }
                                     });
@@ -3849,85 +3986,166 @@ impl eframe::App for ErpApp {
                             ui.set_min_size(Vec2::new(width - 40.0, screen.height() - 40.0));
                             ui.set_max_width(width - 40.0);
                             if self.sysfin_subaba == 0 {
-                                ui.heading("Nova Duplicata");
-                                ui.separator();
-                                egui::ScrollArea::vertical().max_height(screen.height() - 120.0).show(ui, |ui| {
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label("Pedido ID:");
-                                        ui.add(egui::TextEdit::singleline(&mut self.fin_ped_id).desired_width(70.0));
-                                        ui.label("Cadastro ID:");
-                                        ui.add(egui::TextEdit::singleline(&mut self.fin_cad_id).desired_width(70.0));
+                                if let Some(dup_id) = self.fin_parcial_dup_id {
+                                    ui.heading(format!("Baixa Parcial — Dup #{} (RN-24)", dup_id));
+                                    ui.separator();
+                                    let (vlr_tot, vlr_pg, saldo_ab) = self
+                                        .sysfin
+                                        .duplicatas
+                                        .get(&dup_id)
+                                        .map(|d| (d.valor, d.valor_pago, d.saldo_aberto()))
+                                        .unwrap_or((0.0, 0.0, 0.0));
+                                    egui::ScrollArea::vertical().max_height(screen.height() - 120.0).show(ui, |ui| {
+                                        ui.add_space(6.0);
+                                        ui.label(format!("Valor Total: R$ {:.2}", vlr_tot));
+                                        ui.label(format!("Já Pago: R$ {:.2}", vlr_pg));
+                                        ui.strong(format!("Saldo em Aberto: R$ {:.2}", saldo_ab));
+                                        ui.add_space(6.0);
+                                        ui.label("Conta Destino ID:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.lanc_conta_id).desired_width(ui.available_width()));
+                                        ui.label("Valor a Pagar Agora:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.fin_parcial_valor).desired_width(ui.available_width()));
                                     });
-                                    ui.label("Valor:");
-                                    ui.add(egui::TextEdit::singleline(&mut self.fin_valor).desired_width(ui.available_width()));
-                                    ui.label("Nº Boleto (NUM_BOL):");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.fin_num_bol)
-                                            .hint_text("Número bancário / boleto")
-                                            .desired_width(ui.available_width()),
-                                    );
-                                    ui.label("Data de Vencimento (DTA_VENC):");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.fin_dta_venc)
-                                            .hint_text("DD/MM/AAAA")
-                                            .desired_width(ui.available_width()),
-                                    );
-                                });
-                                ui.add_space(12.0);
-                                ui.horizontal(|ui| {
-                                    if ui.add(egui::Button::new("Emitir").fill(ACCENT)).clicked() {
-                                        let pid = self.fin_ped_id.parse::<u64>().unwrap_or(1);
-                                        let cid = self.fin_cad_id.parse::<u64>().unwrap_or(1);
-                                        let val = self.fin_valor.parse::<f64>().unwrap_or(0.0);
-                                        match self.sysfin.emitir_duplicata(1, pid, cid, 1, val) {
-                                            Ok(d) => {
-                                                let bol = self.fin_num_bol.trim().to_string();
-                                                let venc = self.fin_dta_venc.trim().to_string();
-                                                if let Some(dup) = self.sysfin.duplicatas.get_mut(&d.id) {
-                                                    dup.numero_boleto = bol.clone();
-                                                    dup.data_vencimento = venc.clone();
-                                                }
-                                                let mut id_final = d.id;
-                                                let mut db_err = None;
-                                                if let Some(client) = self.db_client.as_mut() {
-                                                    match inserir_duplicata(
-                                                        client,
-                                                        1,
-                                                        pid as i64,
-                                                        cid as i64,
-                                                        1,
-                                                        val,
-                                                        &bol,
-                                                        &venc,
-                                                        "Aberta",
-                                                    ) {
-                                                        Ok(db_id) => {
-                                                            id_final = reatribuir_id_mapa(
-                                                                &mut self.sysfin.duplicatas,
-                                                                d.id,
-                                                                db_id as u64,
-                                                                |item, nid| item.id = nid,
-                                                            );
-                                                            self.sysfin.sincronizar_ids();
+                                    ui.add_space(12.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.add(egui::Button::new("Registrar Pagamento").fill(ACCENT)).clicked() {
+                                            let conta_id = self.lanc_conta_id.trim().parse::<u64>().unwrap_or(1).max(1);
+                                            let vlr_pgto = self.fin_parcial_valor.trim().replace(',', ".").parse::<f64>().unwrap_or(0.0);
+                                            match self.sysfin.baixar_duplicata_parcial(dup_id, conta_id, vlr_pgto) {
+                                                Ok(lanc) => {
+                                                    let (novo_pago, flag_parc, status_str) = self
+                                                        .sysfin
+                                                        .duplicatas
+                                                        .get(&dup_id)
+                                                        .map(|d| (d.valor_pago, d.flag_parcial, d.status.as_str()))
+                                                        .unwrap_or((vlr_pgto, true, "Aberta"));
+                                                    let mut db_err = None;
+                                                    if let Some(client) = self.db_client.as_mut() {
+                                                        if let Err(e) = atualizar_pagamento_duplicata(
+                                                            client,
+                                                            dup_id as i64,
+                                                            novo_pago,
+                                                            flag_parc,
+                                                            status_str,
+                                                        ) {
+                                                            db_err = Some(e.to_string());
                                                         }
-                                                        Err(e) => db_err = Some(e.to_string()),
+                                                        match inserir_lancamento_conta(client, &lanc) {
+                                                            Ok(db_id) => {
+                                                                reatribuir_id_vec(
+                                                                    &mut self.sysfin.lancamentos,
+                                                                    lanc.id,
+                                                                    db_id as u64,
+                                                                    |item| item.id,
+                                                                    |item, nid| item.id = nid,
+                                                                );
+                                                                self.sysfin.sincronizar_ids();
+                                                            }
+                                                            Err(e) => {
+                                                                db_err.get_or_insert_with(|| e.to_string());
+                                                            }
+                                                        }
                                                     }
+                                                    self.mensagem_status = aplicar_aviso_db(
+                                                        format!(
+                                                            "Pagamento de R$ {:.2} registrado na Duplicata #{} ({}).",
+                                                            lanc.valor, dup_id, status_str
+                                                        ),
+                                                        db_err,
+                                                    );
+                                                    self.fin_parcial_dup_id = None;
+                                                    self.fin_drawer_aberto = false;
+                                                    self.salvar_dados();
                                                 }
-                                                self.mensagem_status = aplicar_aviso_db(
-                                                    format!("Duplicata #{} emitida.", id_final),
-                                                    db_err,
-                                                );
-                                                self.fin_drawer_aberto = false;
-                                                self.salvar_dados();
+                                                Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
                                             }
-                                            Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
                                         }
-                                    }
-                                    if ui.button("Fechar").clicked() {
-                                        self.fin_drawer_aberto = false;
-                                    }
-                                });
+                                        if ui.button("Fechar").clicked() {
+                                            self.fin_parcial_dup_id = None;
+                                            self.fin_drawer_aberto = false;
+                                        }
+                                    });
+                                } else {
+                                    ui.heading("Nova Duplicata");
+                                    ui.separator();
+                                    egui::ScrollArea::vertical().max_height(screen.height() - 120.0).show(ui, |ui| {
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label("Pedido ID:");
+                                            ui.add(egui::TextEdit::singleline(&mut self.fin_ped_id).desired_width(70.0));
+                                            ui.label("Cadastro ID:");
+                                            ui.add(egui::TextEdit::singleline(&mut self.fin_cad_id).desired_width(70.0));
+                                        });
+                                        ui.label("Valor:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.fin_valor).desired_width(ui.available_width()));
+                                        ui.label("Nº Boleto (NUM_BOL):");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.fin_num_bol)
+                                                .hint_text("Número bancário / boleto")
+                                                .desired_width(ui.available_width()),
+                                        );
+                                        ui.label("Data de Vencimento (DTA_VENC):");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.fin_dta_venc)
+                                                .hint_text("DD/MM/AAAA")
+                                                .desired_width(ui.available_width()),
+                                        );
+                                    });
+                                    ui.add_space(12.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.add(egui::Button::new("Emitir").fill(ACCENT)).clicked() {
+                                            let pid = self.fin_ped_id.parse::<u64>().unwrap_or(1);
+                                            let cid = self.fin_cad_id.parse::<u64>().unwrap_or(1);
+                                            let val = self.fin_valor.parse::<f64>().unwrap_or(0.0);
+                                            match self.sysfin.emitir_duplicata(1, pid, cid, 1, val) {
+                                                Ok(d) => {
+                                                    let bol = self.fin_num_bol.trim().to_string();
+                                                    let venc = self.fin_dta_venc.trim().to_string();
+                                                    if let Some(dup) = self.sysfin.duplicatas.get_mut(&d.id) {
+                                                        dup.numero_boleto = bol.clone();
+                                                        dup.data_vencimento = venc.clone();
+                                                    }
+                                                    let mut id_final = d.id;
+                                                    let mut db_err = None;
+                                                    if let Some(client) = self.db_client.as_mut() {
+                                                        match inserir_duplicata(
+                                                            client,
+                                                            1,
+                                                            pid as i64,
+                                                            cid as i64,
+                                                            1,
+                                                            val,
+                                                            &bol,
+                                                            &venc,
+                                                            "Aberta",
+                                                        ) {
+                                                            Ok(db_id) => {
+                                                                id_final = reatribuir_id_mapa(
+                                                                    &mut self.sysfin.duplicatas,
+                                                                    d.id,
+                                                                    db_id as u64,
+                                                                    |item, nid| item.id = nid,
+                                                                );
+                                                                self.sysfin.sincronizar_ids();
+                                                            }
+                                                            Err(e) => db_err = Some(e.to_string()),
+                                                        }
+                                                    }
+                                                    self.mensagem_status = aplicar_aviso_db(
+                                                        format!("Duplicata #{} emitida.", id_final),
+                                                        db_err,
+                                                    );
+                                                    self.fin_drawer_aberto = false;
+                                                    self.salvar_dados();
+                                                }
+                                                Err(e) => self.mensagem_status = format!("Erro: {:?}", e),
+                                            }
+                                        }
+                                        if ui.button("Fechar").clicked() {
+                                            self.fin_drawer_aberto = false;
+                                        }
+                                    });
+                                }
                             } else if self.sysfin_subaba == 1 {
                                 ui.heading("Novo Lançamento (SysBcCx)");
                                 ui.separator();

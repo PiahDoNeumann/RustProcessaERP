@@ -83,10 +83,24 @@ pub struct Duplicata {
     pub numero_parcela: u32,
     pub valor: f64,
     #[serde(default)]
+    pub valor_pago: f64,
+    #[serde(default)]
+    pub flag_parcial: bool, // FLAG_PARC = 1 (RN-24)
+    #[serde(default)]
     pub numero_boleto: String, // NUM_BOL
     #[serde(default)]
     pub data_vencimento: String, // DTA_VENC
     pub status: StatusDuplicata,
+}
+
+impl Duplicata {
+    pub fn saldo_aberto(&self) -> f64 {
+        if self.status == StatusDuplicata::Paga {
+            0.0
+        } else {
+            (self.valor - self.valor_pago).max(0.0)
+        }
+    }
 }
 
 /// Movimento financeiro em conta (`CONTAS_LANCAMENTOS` / `TAccount`).
@@ -171,6 +185,8 @@ impl SysFinService {
             cadastro_id,
             numero_parcela,
             valor,
+            valor_pago: 0.0,
+            flag_parcial: false,
             numero_boleto: String::new(),
             data_vencimento: String::new(),
             status: StatusDuplicata::Aberta,
@@ -184,18 +200,33 @@ impl SysFinService {
             .duplicatas
             .get_mut(&duplicata_id)
             .ok_or(SysFinError::DuplicataNaoEncontrada)?;
-        if dup.status != StatusDuplicata::Aberta {
+        if dup.status != StatusDuplicata::Aberta || dup.valor_pago > 0.0 {
             return Err(SysFinError::DuplicataJaLiquidada);
         }
         dup.status = StatusDuplicata::Cancelada;
         Ok(())
     }
 
-    /// Baixa uma duplicata aberta e gera o lançamento efetivo na conta.
+    /// Baixa integralmente o saldo remanescente de uma duplicata aberta e gera o lançamento efetivo.
     pub fn baixar_duplicata(
         &mut self,
         duplicata_id: u64,
         conta_id: u64,
+    ) -> Result<LancamentoConta, SysFinError> {
+        let restante = self
+            .duplicatas
+            .get(&duplicata_id)
+            .ok_or(SysFinError::DuplicataNaoEncontrada)?
+            .saldo_aberto();
+        self.baixar_duplicata_parcial(duplicata_id, conta_id, restante)
+    }
+
+    /// Registra pagamento parcial ou total de uma duplicata (`FLAG_PARC = 1` — RN-24).
+    pub fn baixar_duplicata_parcial(
+        &mut self,
+        duplicata_id: u64,
+        conta_id: u64,
+        valor_pagamento: f64,
     ) -> Result<LancamentoConta, SysFinError> {
         let dup = self
             .duplicatas
@@ -204,7 +235,28 @@ impl SysFinService {
         if dup.status != StatusDuplicata::Aberta {
             return Err(SysFinError::DuplicataJaLiquidada);
         }
-        dup.status = StatusDuplicata::Paga;
+        let restante = (dup.valor - dup.valor_pago).max(0.0);
+        if valor_pagamento <= 0.0 || valor_pagamento > restante + 1e-6 {
+            return Err(SysFinError::ValorInvalido);
+        }
+        let (valor_lancado, hist) = if valor_pagamento + 1e-6 >= restante {
+            dup.valor_pago = dup.valor;
+            dup.status = StatusDuplicata::Paga;
+            (
+                restante,
+                format!("Baixa duplicata #{} (Pedido #{})", dup.id, dup.pedido_id),
+            )
+        } else {
+            dup.valor_pago += valor_pagamento;
+            dup.flag_parcial = true;
+            (
+                valor_pagamento,
+                format!(
+                    "Baixa parcial duplicata #{} (Pedido #{})",
+                    dup.id, dup.pedido_id
+                ),
+            )
+        };
 
         if self.next_lanc_id == 0 {
             self.next_lanc_id = 1;
@@ -219,8 +271,8 @@ impl SysFinService {
             os_id: None,
             tipo: TipoLancamento::Efetivo,
             natureza: NaturezaLancamento::Credito,
-            valor: dup.valor,
-            historico: format!("Baixa duplicata #{} (Pedido #{})", dup.id, dup.pedido_id),
+            valor: valor_lancado,
+            historico: hist,
         };
         self.lancamentos.push(lanc.clone());
         Ok(lanc)
@@ -505,5 +557,36 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn pagamento_parcial_marca_flag_parc_rn24_e_quita_saldo_restante() {
+        let mut fin = SysFinService::new();
+        let dup = fin.emitir_duplicata(1, 55, 10, 1, 300.0).unwrap();
+
+        // Pagamento parcial de R$ 120,00 marca FLAG_PARC = true e mantém Aberta
+        let l1 = fin.baixar_duplicata_parcial(dup.id, 1, 120.0).unwrap();
+        assert_eq!(l1.valor, 120.0);
+        let d_parc = fin.duplicatas.get(&dup.id).unwrap();
+        assert!(d_parc.flag_parcial);
+        assert_eq!(d_parc.status, StatusDuplicata::Aberta);
+        assert_eq!(d_parc.saldo_aberto(), 180.0);
+        // Não permite cancelar duplicata parcialmente paga nem pagar acima do saldo
+        assert_eq!(
+            fin.cancelar_duplicata(dup.id),
+            Err(SysFinError::DuplicataJaLiquidada)
+        );
+        assert_eq!(
+            fin.baixar_duplicata_parcial(dup.id, 1, 200.0),
+            Err(SysFinError::ValorInvalido)
+        );
+
+        // Quita o saldo restante de R$ 180,00
+        let l2 = fin.baixar_duplicata(dup.id, 1).unwrap();
+        assert_eq!(l2.valor, 180.0);
+        let d_fim = fin.duplicatas.get(&dup.id).unwrap();
+        assert!(d_fim.flag_parcial);
+        assert_eq!(d_fim.status, StatusDuplicata::Paga);
+        assert_eq!(d_fim.saldo_aberto(), 0.0);
     }
 }

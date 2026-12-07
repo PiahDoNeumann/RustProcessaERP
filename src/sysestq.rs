@@ -12,7 +12,7 @@ pub enum TipoOperacaoEstoque {
     Subtrai,
 }
 
-/// Matriz de flags de um tipo de movimentação (`TIPO_MOVIM_ESTQ`).
+/// Matriz de flags de um tipo de movimentação (`TIPO_MOVIM_ESTQ` — RN-43).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TipoMovimentacaoEstoque {
     pub codigo: String,
@@ -22,6 +22,96 @@ pub struct TipoMovimentacaoEstoque {
     pub op_garantia: TipoOperacaoEstoque,
     pub op_quarentena: TipoOperacaoEstoque,
     pub op_pedido_aberto: TipoOperacaoEstoque,
+}
+
+impl TipoMovimentacaoEstoque {
+    /// Catálogo padrão de matrizes de transição dos 5 saldos do legado Delphi (`TIPO_MOVIM_ESTQ` — RN-43).
+    pub fn catalogo_padrao() -> Vec<Self> {
+        use TipoOperacaoEstoque::{Nenhuma, Soma, Subtrai};
+        vec![
+            Self {
+                codigo: "ENT".into(),
+                descricao: "Entrada Física (+Físico)".into(),
+                op_fisico: Soma,
+                op_reserva: Nenhuma,
+                op_garantia: Nenhuma,
+                op_quarentena: Nenhuma,
+                op_pedido_aberto: Nenhuma,
+            },
+            Self {
+                codigo: "SAI".into(),
+                descricao: "Saída Física (-Físico)".into(),
+                op_fisico: Subtrai,
+                op_reserva: Nenhuma,
+                op_garantia: Nenhuma,
+                op_quarentena: Nenhuma,
+                op_pedido_aberto: Nenhuma,
+            },
+            Self {
+                codigo: "RES".into(),
+                descricao: "Reserva Comercial (-Físico / +Reserva)".into(),
+                op_fisico: Subtrai,
+                op_reserva: Soma,
+                op_garantia: Nenhuma,
+                op_quarentena: Nenhuma,
+                op_pedido_aberto: Nenhuma,
+            },
+            Self {
+                codigo: "LIB_RES".into(),
+                descricao: "Liberação Reserva (+Físico / -Reserva)".into(),
+                op_fisico: Soma,
+                op_reserva: Subtrai,
+                op_garantia: Nenhuma,
+                op_quarentena: Nenhuma,
+                op_pedido_aberto: Nenhuma,
+            },
+            Self {
+                codigo: "QRN_ENT".into(),
+                descricao: "Entrada Quarentena (+Quarentena)".into(),
+                op_fisico: Nenhuma,
+                op_reserva: Nenhuma,
+                op_garantia: Nenhuma,
+                op_quarentena: Soma,
+                op_pedido_aberto: Nenhuma,
+            },
+            Self {
+                codigo: "QRN_APR".into(),
+                descricao: "Aprovação Quarentena (-Quarentena / +Físico)".into(),
+                op_fisico: Soma,
+                op_reserva: Nenhuma,
+                op_garantia: Nenhuma,
+                op_quarentena: Subtrai,
+                op_pedido_aberto: Nenhuma,
+            },
+            Self {
+                codigo: "GRT_REM".into(),
+                descricao: "Remessa Garantia (-Físico / +Garantia)".into(),
+                op_fisico: Subtrai,
+                op_reserva: Nenhuma,
+                op_garantia: Soma,
+                op_quarentena: Nenhuma,
+                op_pedido_aberto: Nenhuma,
+            },
+            Self {
+                codigo: "CMP_PED".into(),
+                descricao: "Pedido Compra Emitido (+Ped. Aberto)".into(),
+                op_fisico: Nenhuma,
+                op_reserva: Nenhuma,
+                op_garantia: Nenhuma,
+                op_quarentena: Nenhuma,
+                op_pedido_aberto: Soma,
+            },
+            Self {
+                codigo: "CMP_REC".into(),
+                descricao: "Recebimento Compra (-Ped. Aberto / +Físico)".into(),
+                op_fisico: Soma,
+                op_reserva: Nenhuma,
+                op_garantia: Nenhuma,
+                op_quarentena: Nenhuma,
+                op_pedido_aberto: Subtrai,
+            },
+        ]
+    }
 }
 
 /// Produto (`PRODUTOS` do `SysEstq.sql`).
@@ -259,5 +349,27 @@ mod tests {
         assert_eq!(prod2.id, 2);
         assert_eq!(prod2.unidade, "UN");
         assert_eq!(prod2.fator_conversao, 1.0);
+    }
+
+    #[test]
+    fn catalogo_padrao_rn43_cobre_todos_os_cinco_saldos() {
+        let mut estq = SysEstqService::new();
+        let almox = estq.criar_almoxarifado(1, "Geral");
+        let cat = TipoMovimentacaoEstoque::catalogo_padrao();
+        let cmp_ped = cat.iter().find(|t| t.codigo == "CMP_PED").unwrap();
+        let cmp_rec = cat.iter().find(|t| t.codigo == "CMP_REC").unwrap();
+        let qrn_ent = cat.iter().find(|t| t.codigo == "QRN_ENT").unwrap();
+        let qrn_apr = cat.iter().find(|t| t.codigo == "QRN_APR").unwrap();
+
+        estq.movimentar(5, almox.id, 20.0, cmp_ped).unwrap();
+        assert_eq!(estq.saldos_gerais.get(&5).unwrap().pedido_aberto, 20.0);
+        estq.movimentar(5, almox.id, 12.0, cmp_rec).unwrap();
+        assert_eq!(estq.saldos_gerais.get(&5).unwrap().pedido_aberto, 8.0);
+        assert_eq!(estq.saldos_almox.get(&(5, almox.id)).unwrap().fisico, 12.0);
+
+        estq.movimentar(5, almox.id, 4.0, qrn_ent).unwrap();
+        estq.movimentar(5, almox.id, 4.0, qrn_apr).unwrap();
+        assert_eq!(estq.saldos_almox.get(&(5, almox.id)).unwrap().fisico, 16.0);
+        assert_eq!(estq.saldos_almox.get(&(5, almox.id)).unwrap().quarentena, 0.0);
     }
 }

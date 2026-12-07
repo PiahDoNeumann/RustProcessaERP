@@ -187,12 +187,16 @@ CREATE TABLE IF NOT EXISTS duplicatas (
     cadastro_id BIGINT NOT NULL REFERENCES cadastros(id),
     numero_parcela INT NOT NULL,
     valor DOUBLE PRECISION NOT NULL,
+    valor_pago DOUBLE PRECISION NOT NULL DEFAULT 0,
+    flag_parcial BOOLEAN NOT NULL DEFAULT FALSE,
     numero_boleto TEXT NOT NULL DEFAULT '',
     data_vencimento TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL
 );
 ALTER TABLE duplicatas ADD COLUMN IF NOT EXISTS numero_boleto TEXT NOT NULL DEFAULT '';
 ALTER TABLE duplicatas ADD COLUMN IF NOT EXISTS data_vencimento TEXT NOT NULL DEFAULT '';
+ALTER TABLE duplicatas ADD COLUMN IF NOT EXISTS valor_pago DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE duplicatas ADD COLUMN IF NOT EXISTS flag_parcial BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE TABLE IF NOT EXISTS contas_lancamentos (
     id BIGSERIAL PRIMARY KEY,
@@ -645,6 +649,21 @@ pub fn atualizar_status_duplicata(
     Ok(())
 }
 
+/// Atualiza valor pago, `flag_parcial` (`FLAG_PARC` — RN-24) e status de uma duplicata no PostgreSQL.
+pub fn atualizar_pagamento_duplicata(
+    client: &mut Client,
+    duplicata_id: i64,
+    valor_pago: f64,
+    flag_parcial: bool,
+    status: &str,
+) -> Result<(), postgres::Error> {
+    client.execute(
+        "UPDATE duplicatas SET valor_pago = $1, flag_parcial = $2, status = $3 WHERE id = $4",
+        &[&valor_pago, &flag_parcial, &status, &duplicata_id],
+    )?;
+    Ok(())
+}
+
 /// Atualiza o status e flag de aprovação (`DTA_APR` — RN-55) de uma ordem de serviço no PostgreSQL.
 pub fn atualizar_status_ordem_servico(
     client: &mut Client,
@@ -782,23 +801,33 @@ pub fn listar_pedidos(client: &mut Client) -> Result<Vec<PedidoComercial>, postg
 /// Lista duplicatas financeiras cadastradas no PostgreSQL.
 pub fn listar_duplicatas(client: &mut Client) -> Result<Vec<Duplicata>, postgres::Error> {
     let rows = client.query(
-        "SELECT id, empresa_id, pedido_id, cadastro_id, numero_parcela, valor, numero_boleto, data_vencimento, status FROM duplicatas ORDER BY id",
+        "SELECT id, empresa_id, pedido_id, cadastro_id, numero_parcela, valor, valor_pago, flag_parcial, numero_boleto, data_vencimento, status FROM duplicatas ORDER BY id",
         &[],
     )?;
     Ok(rows
         .into_iter()
         .map(|r| {
-            let status_str: String = r.get(8);
+            let valor: f64 = r.get(5);
+            let valor_pago_db: f64 = r.get(6);
+            let status_str: String = r.get(10);
+            let status = StatusDuplicata::from_str_db(&status_str);
+            let valor_pago = if status == StatusDuplicata::Paga && valor_pago_db <= 0.0 {
+                valor
+            } else {
+                valor_pago_db
+            };
             Duplicata {
                 id: r.get::<_, i64>(0) as u64,
                 empresa_id: r.get::<_, i64>(1) as u64,
                 pedido_id: r.get::<_, i64>(2) as u64,
                 cadastro_id: r.get::<_, i64>(3) as u64,
                 numero_parcela: r.get::<_, i32>(4) as u32,
-                valor: r.get(5),
-                numero_boleto: r.get(6),
-                data_vencimento: r.get(7),
-                status: StatusDuplicata::from_str_db(&status_str),
+                valor,
+                valor_pago,
+                flag_parcial: r.get(7),
+                numero_boleto: r.get(8),
+                data_vencimento: r.get(9),
+                status,
             }
         })
         .collect())
