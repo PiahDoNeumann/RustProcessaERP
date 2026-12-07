@@ -55,6 +55,27 @@ pub enum PapelCadastro {
     Representante,
 }
 
+impl PapelCadastro {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PapelCadastro::Cliente => "Cliente",
+            PapelCadastro::Fornecedor => "Fornecedor",
+            PapelCadastro::Funcionario => "Funcionario",
+            PapelCadastro::Representante => "Representante",
+        }
+    }
+
+    pub fn from_str_db(s: &str) -> Option<Self> {
+        match s {
+            "Cliente" => Some(PapelCadastro::Cliente),
+            "Fornecedor" => Some(PapelCadastro::Fornecedor),
+            "Funcionario" => Some(PapelCadastro::Funcionario),
+            "Representante" => Some(PapelCadastro::Representante),
+            _ => None,
+        }
+    }
+}
+
 /// Flags de permissão por programa/rotina (`PROGRAMAS` no SysMan).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissoesPrograma {
@@ -260,5 +281,18 @@ mod tests {
         assert_eq!(formatar_documento("12345678900", true), "123.456.789-00");
         assert_eq!(limpar_documento("12.abc.345/0001-99", false), "12ABC345000199");
         assert_eq!(formatar_documento("12ABC345000199", false), "12.ABC.345/0001-99");
+    }
+
+    #[test]
+    fn converte_papel_cadastro_para_banco() {
+        for papel in [
+            PapelCadastro::Cliente,
+            PapelCadastro::Fornecedor,
+            PapelCadastro::Funcionario,
+            PapelCadastro::Representante,
+        ] {
+            assert_eq!(PapelCadastro::from_str_db(papel.as_str()), Some(papel));
+        }
+        assert_eq!(PapelCadastro::from_str_db("Desconhecido"), None);
     }
 }

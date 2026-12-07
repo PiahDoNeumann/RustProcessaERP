@@ -42,6 +42,24 @@ pub enum TipoInsumo {
     Servico,
 }
 
+impl TipoInsumo {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TipoInsumo::Material => "Material",
+            TipoInsumo::MaoDeObra => "MaoDeObra",
+            TipoInsumo::Servico => "Servico",
+        }
+    }
+
+    pub fn from_str_db(s: &str) -> Self {
+        match s {
+            "Material" => TipoInsumo::Material,
+            "MaoDeObra" => TipoInsumo::MaoDeObra,
+            _ => TipoInsumo::Servico,
+        }
+    }
+}
+
 /// Insumo consumido por um item de OS (`INSUMOS` / `TInsumo`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InsumoOS {
@@ -183,5 +201,13 @@ mod tests {
         assert_eq!(salva.custo_total(), 240.0);
         assert_eq!(salva.status, StatusOrdemServico::Concluida);
         assert_eq!(salva.historico_status.len(), 3);
+    }
+
+    #[test]
+    fn converte_tipo_insumo_para_banco() {
+        for tipo in [TipoInsumo::Material, TipoInsumo::MaoDeObra, TipoInsumo::Servico] {
+            assert_eq!(TipoInsumo::from_str_db(tipo.as_str()), tipo);
+        }
+        assert_eq!(TipoInsumo::from_str_db("Outro"), TipoInsumo::Servico);
     }
 }

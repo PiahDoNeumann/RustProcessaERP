@@ -15,14 +15,16 @@ use crate::db::{
     conectar_e_migrar, inserir_acabamento, inserir_almoxarifado, inserir_cadastro,
     inserir_caixa_pdv, inserir_cenario_financeiro, inserir_conta_classificacao,
     inserir_cotacao_compra, inserir_duplicata, inserir_empresa, inserir_evento,
-    inserir_item_ficha_tecnica, inserir_manifesto, inserir_ocorrencia_rodoviaria,
-    inserir_operador, inserir_oportunidade_crm, inserir_ordem_producao, inserir_ordem_servico,
-    inserir_pedido, inserir_produto, inserir_venda_pdv, listar_acabamentos, listar_acessos,
+    inserir_insumo_os, inserir_item_ficha_tecnica, inserir_item_pedido, inserir_manifesto,
+    inserir_ocorrencia_rodoviaria, inserir_operador, inserir_oportunidade_crm,
+    inserir_ordem_producao, inserir_ordem_servico, inserir_parcela_pedido, inserir_pedido,
+    inserir_produto, inserir_venda_pdv, listar_acabamentos, listar_acessos,
     listar_almoxarifados, listar_cadastros, listar_caixas_pdv, listar_cenarios_financeiros,
     listar_contas_classificacao, listar_cotacoes_compra, listar_duplicatas, listar_empresas,
     listar_eventos, listar_fichas_tecnicas, listar_manifestos, listar_ocorrencias_rodoviarias,
     listar_operadores, listar_oportunidades_crm, listar_ordens_producao, listar_ordens_servico,
-    listar_pedidos, listar_produtos, listar_vendas_pdv, salvar_acesso, DbConfig,
+    listar_pedidos, listar_produtos, listar_vendas_pdv, salvar_acesso, salvar_papeis_cadastro,
+    DbConfig,
 };
 use crate::pdv::{FormaPagamento, ItemPdv, PdvService};
 use crate::syscad::{
@@ -361,8 +363,13 @@ impl Default for ErpApp {
             }
             if let Ok(cads) = listar_cadastros(client) {
                 for mut cad in cads {
-                    if let Some(local) = syscad.cadastros.get(&cad.id) {
-                        cad.papeis = local.papeis.clone();
+                    if cad.papeis.is_empty() {
+                        if let Some(local) = syscad.cadastros.get(&cad.id) {
+                            cad.papeis = local.papeis.clone();
+                        }
+                    }
+                    if cad.papeis.is_empty() {
+                        cad.papeis.insert(PapelCadastro::Cliente);
                     }
                     syscad.cadastros.insert(cad.id, cad);
                 }
@@ -380,8 +387,12 @@ impl Default for ErpApp {
             if let Ok(peds) = listar_pedidos(client) {
                 for mut ped in peds {
                     if let Some(local) = sysped.pedidos.get(&ped.id) {
-                        ped.itens = local.itens.clone();
-                        ped.parcelas = local.parcelas.clone();
+                        if ped.itens.is_empty() {
+                            ped.itens = local.itens.clone();
+                        }
+                        if ped.parcelas.is_empty() {
+                            ped.parcelas = local.parcelas.clone();
+                        }
                         ped.historico = local.historico.clone();
                     }
                     sysped.pedidos.insert(ped.id, ped);
@@ -395,7 +406,9 @@ impl Default for ErpApp {
             if let Ok(ordens) = listar_ordens_servico(client) {
                 for mut os in ordens {
                     if let Some(local) = syssrv.ordens.get(&os.id) {
-                        os.insumos = local.insumos.clone();
+                        if os.insumos.is_empty() {
+                            os.insumos = local.insumos.clone();
+                        }
                         os.historico_status = local.historico_status.clone();
                     }
                     syssrv.ordens.insert(os.id, os);
@@ -1454,16 +1467,22 @@ impl eframe::App for ErpApp {
                                             .get(&id)
                                             .map(|p| (p.total(), p.cadastro_id))
                                             .unwrap_or((0.0, 1));
+                                        let parcela = ParcelaPedido {
+                                            numero: 1,
+                                            valor: total,
+                                            dias_vencimento: 30,
+                                        };
                                         let r = self.sysped.faturar_pedido(
                                             id,
-                                            vec![ParcelaPedido {
-                                                numero: 1,
-                                                valor: total,
-                                                dias_vencimento: 30,
-                                            }],
+                                            vec![parcela.clone()],
                                             op,
                                         );
                                         if r.is_ok() {
+                                            if let Some(client) = self.db_client.as_mut() {
+                                                if let Err(e) = inserir_parcela_pedido(client, id as i64, &parcela) {
+                                                    db_err_fat = Some(e.to_string());
+                                                }
+                                            }
                                             // Regra do Delphi: faturamento gera duplicata automaticamente no SysFin
                                             if let Ok(dup) = self.sysfin.emitir_duplicata(1, id, cad_id, 1, total) {
                                                 if let Some(client) = self.db_client.as_mut() {
@@ -1487,7 +1506,9 @@ impl eframe::App for ErpApp {
                                                             );
                                                             self.sysfin.sincronizar_ids();
                                                         }
-                                                        Err(e) => db_err_fat = Some(e.to_string()),
+                                                        Err(e) => {
+                                                            db_err_fat.get_or_insert_with(|| e.to_string());
+                                                        }
                                                     }
                                                 }
                                             }
@@ -2672,6 +2693,7 @@ impl eframe::App for ErpApp {
                                     if self.cad_nome.trim().is_empty() || doc_limpo.is_empty() || papeis.is_empty() {
                                         self.mensagem_status = "Preencha Nome, Documento e ao menos 1 papel.".to_string();
                                     } else if let Some(cid) = self.cad_edit_id {
+                                        let papeis_set: std::collections::HashSet<PapelCadastro> = papeis.into_iter().collect();
                                         if let Some(c) = self.syscad.cadastros.get_mut(&cid) {
                                             c.nome_razao = self.cad_nome.trim().to_string();
                                             c.documento = doc_limpo.clone();
@@ -2682,10 +2704,11 @@ impl eframe::App for ErpApp {
                                             c.complemento = self.cad_cmp.trim().to_string();
                                             c.cep = self.cad_cep.trim().to_string();
                                             c.area_atuacao = self.cad_area.trim().to_string();
-                                            c.papeis = papeis.into_iter().collect();
+                                            c.papeis = papeis_set.clone();
                                         }
+                                        let mut db_err = None;
                                         if let Some(client) = self.db_client.as_mut() {
-                                            let _ = atualizar_cadastro(
+                                            if let Err(e) = atualizar_cadastro(
                                                 client,
                                                 cid as i64,
                                                 tcad,
@@ -2698,14 +2721,22 @@ impl eframe::App for ErpApp {
                                                 self.cad_cmp.trim(),
                                                 self.cad_cep.trim(),
                                                 self.cad_area.trim(),
-                                            );
+                                            ) {
+                                                db_err = Some(e.to_string());
+                                            } else if let Err(e) = salvar_papeis_cadastro(client, cid as i64, &papeis_set) {
+                                                db_err = Some(e.to_string());
+                                            }
                                         }
-                                        self.mensagem_status = format!("Cadastro #{} atualizado.", cid);
+                                        self.mensagem_status = aplicar_aviso_db(
+                                            format!("Cadastro #{} atualizado.", cid),
+                                            db_err,
+                                        );
                                         self.cad_edit_id = None;
                                         self.cad_drawer_aberto = false;
                                         self.salvar_dados();
                                     } else {
                                         let eid = self.cad_emp_id.parse::<u64>().unwrap_or(1);
+                                        let papeis_set: std::collections::HashSet<PapelCadastro> = papeis.iter().copied().collect();
                                         match self.syscad.criar_cadastro(eid, self.cad_nome.trim(), &doc_limpo, papeis) {
                                             Ok(c) => {
                                                 if let Some(cad) = self.syscad.cadastros.get_mut(&c.id) {
@@ -2742,6 +2773,9 @@ impl eframe::App for ErpApp {
                                                                 |item, nid| item.id = nid,
                                                             );
                                                             self.syscad.sincronizar_ids();
+                                                            if let Err(e) = salvar_papeis_cadastro(client, id_final as i64, &papeis_set) {
+                                                                db_err = Some(e.to_string());
+                                                            }
                                                         }
                                                         Err(e) => db_err = Some(e.to_string()),
                                                     }
@@ -3213,16 +3247,17 @@ impl eframe::App for ErpApp {
                                     let val = self.ped_valor.parse::<f64>().unwrap_or(0.0);
                                     let desc = self.ped_desc.parse::<f64>().unwrap_or(0.0);
                                     let op = self.sessao.as_ref().map(|s| s.login.as_str()).unwrap_or("admin");
+                                    let item_ped = ItemPedidoComercial {
+                                        produto_id: pid,
+                                        quantidade: qtd,
+                                        valor_unitario: val,
+                                        desconto: desc,
+                                    };
                                     match self.sysped.criar_pedido(
                                         1,
                                         cid,
                                         self.ped_tipo,
-                                        vec![ItemPedidoComercial {
-                                            produto_id: pid,
-                                            quantidade: qtd,
-                                            valor_unitario: val,
-                                            desconto: desc,
-                                        }],
+                                        vec![item_ped.clone()],
                                         op,
                                     ) {
                                         Ok(p) => {
@@ -3255,6 +3290,9 @@ impl eframe::App for ErpApp {
                                                             |item, nid| item.id = nid,
                                                         );
                                                         self.sysped.sincronizar_ids();
+                                                        if let Err(e) = inserir_item_pedido(client, id_final as i64, &item_ped) {
+                                                            db_err = Some(e.to_string());
+                                                        }
                                                     }
                                                     Err(e) => db_err = Some(e.to_string()),
                                                 }
@@ -3431,14 +3469,15 @@ impl eframe::App for ErpApp {
                                             item.data_fim = fim.clone();
                                             item.prazos = prazos.clone();
                                         }
+                                        let insumo_inicial = InsumoOS {
+                                            descricao: "Atendimento inicial".into(),
+                                            tipo: TipoInsumo::Servico,
+                                            quantidade: 1.0,
+                                            custo_unitario: 100.0,
+                                        };
                                         let _ = self.syssrv.adicionar_insumo(
                                             os.id,
-                                            InsumoOS {
-                                                descricao: "Atendimento inicial".into(),
-                                                tipo: TipoInsumo::Servico,
-                                                quantidade: 1.0,
-                                                custo_unitario: 100.0,
-                                            },
+                                            insumo_inicial.clone(),
                                         );
                                         let mut id_final = os.id;
                                         let mut db_err = None;
@@ -3461,6 +3500,9 @@ impl eframe::App for ErpApp {
                                                         |item, nid| item.id = nid,
                                                     );
                                                     self.syssrv.sincronizar_ids();
+                                                    if let Err(e) = inserir_insumo_os(client, id_final as i64, &insumo_inicial) {
+                                                        db_err = Some(e.to_string());
+                                                    }
                                                 }
                                                 Err(e) => db_err = Some(e.to_string()),
                                             }
